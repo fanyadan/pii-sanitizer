@@ -55,6 +55,9 @@ def _call_llm(prompt: str, model: str = "gemma4:26b") -> str:
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": prompt}
         ],
+        # Gemma 4 thinking can consume the full num_predict budget and leave
+        # message.content empty. Redaction needs the constrained JSON answer.
+        think=False,
         options={"temperature": 0.1, "num_predict": 2048}
     )
     return response["message"]["content"].strip()
