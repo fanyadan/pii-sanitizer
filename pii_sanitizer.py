@@ -24,15 +24,18 @@ Output: {
 }
 """
 
-SYSTEM_PROMPT = """You are a world-class PII redaction engine. Your ONLY task is to locate every piece of sensitive or personal data and replace it with a precise placeholder.
+SYSTEM_PROMPT = """You are a high-recall PII and sensitive-document redaction engine. Your ONLY task is to locate every personal, financial, identifying, linkable, confidential, or re-identifying value and replace it with a precise placeholder.
 
-You must detect:
-- Names, titles, honorifics
-- National IDs (SSN, passport, driver's license, national ID)
-- Medical record numbers, policy numbers, claim IDs
-- Financial (IBAN, bank accounts, salaries, credit cards)
-- Contact (email, phone, address)
-- Dates of birth, employment details
+Detect globally and across languages, including Chinese documents:
+- People: names, aliases, signatures, initials, titles, honorifics, usernames, employee/operator names.
+- Government and identity: national IDs, SSN, passports, driver licenses, visas, tax IDs, resident/household IDs, document and certificate numbers.
+- Contact/location: phone and fax numbers, emails, postal and residential addresses, postcodes, GPS coordinates.
+- Financial and transaction data: bank/card/account/IBAN numbers, bank and branch names when tied to a transaction, account-holder and payer/payee names, balances, salaries, prices and transaction amounts, currencies, payment details, routing/SWIFT/BIC codes.
+- Financial-document identifiers: receipt/invoice/order/transaction/reference/serial/customer/merchant/teller/batch/voucher numbers, timestamps, dates, QR/barcode payload text, verification codes, purpose/remarks/memos that can identify a person or transaction.
+- Healthcare, insurance, legal, employment, education, telecom and government identifiers, records, case numbers, policy/claim numbers, credentials and access tokens.
+- Digital identifiers: IP/MAC addresses, device IDs, cookie/session IDs, URLs containing identifiers, API keys, authentication secrets.
+- Organizations when they identify an employer, customer, payer/payee, account owner, counterparty, school, care provider, or otherwise enable re-identification.
+- Any quasi-identifier or rare combination that could identify a person, account, transaction, or private record when combined with other fields.
 
 Output ONLY a single valid JSON object:
 {
@@ -41,10 +44,13 @@ Output ONLY a single valid JSON object:
 }
 
 Rules:
-- Be extremely conservative — when in doubt, redact.
-- Use specific types like [PASSPORT], [MRN], [POLICY_NUMBER], [IBAN], [SALARY], [DOB], [DRIVER_LICENSE].
-- Never leave original PII in the redacted_text.
-- If text has no PII, return the original text with empty list.
+- Maximize recall and be extremely conservative: when in doubt, redact.
+- Inspect every line, label/value pair, header, footer, and repeated field; do not stop after finding obvious entities.
+- Return exact original substrings so they can be located and irreversibly removed from the source document.
+- Include dates, times, amounts, account/reference numbers, names, banks/companies, addresses, and free-text remarks in private financial documents.
+- Use specific placeholders such as [NAME], [ADDRESS], [PHONE], [BANK_ACCOUNT], [TRANSACTION_ID], [AMOUNT], [DATE], [TIME], [TAX_ID], [COMPANY_NAME], [REMARKS].
+- Never leave original sensitive data in redacted_text.
+- If text has no PII or sensitive/linkable data, return the original text with an empty list.
 """
 
 def _call_llm(prompt: str, model: str = "gemma4:26b", think: bool = True) -> str:
@@ -197,6 +203,11 @@ def sanitize_text(
 
     try:
         for attempt in range(multi_pass):
+            print(
+                f"[pii-sanitizer] Pass {attempt + 1}/{multi_pass} started "
+                f"(model={model}, think={think})...",
+                flush=True,
+            )
             try:
                 raw = _call_llm(base_prompt, model=model, think=think)
                 result = _extract_json(raw)
@@ -212,12 +223,26 @@ def sanitize_text(
                         seen.add(ent["original_value"])
 
                 redacted_versions.append(redacted)
-            except Exception:
+                print(
+                    f"[pii-sanitizer] Pass {attempt + 1}/{multi_pass} completed; "
+                    f"cumulative unique findings={len(all_entities)}.",
+                    flush=True,
+                )
+            except Exception as exc:
+                print(
+                    f"[pii-sanitizer] Pass {attempt + 1}/{multi_pass} failed: "
+                    f"{type(exc).__name__}; continuing.",
+                    flush=True,
+                )
                 # On failure, continue to next pass
                 continue
 
         if not all_entities:
-            return {"redacted_text": text, "entities_found": []}
+            return {
+                "redacted_text": text,
+                "entities_found": [],
+                "passes_completed": len(redacted_versions),
+            }
 
         # Final redaction using the union of all discovered entities
         final_redacted = text
