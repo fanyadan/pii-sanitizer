@@ -50,7 +50,7 @@ print(result["redacted_text"])
 ## Notes
 
 - Uses local `gemma4:26b` model
-- Gemma 4 thinking is disabled in `_call_llm`; otherwise hidden reasoning can consume the output budget and leave `message.content` empty, causing JSON extraction failures
+- Gemma 4 thinking is enabled in `_call_llm` for maximum contextual recall, with `num_predict=81920` so the reasoning phase has enough budget to still produce the required JSON response
 - Supports multi-pass mode for higher accuracy
 - **Always emit progress output** during LLM inference (user strongly dislikes silent execution on long-running tasks)
 - Runs 100% locally with no data leaving your system
