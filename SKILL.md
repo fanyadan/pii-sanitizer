@@ -50,7 +50,7 @@ print(result["redacted_text"])
 ## Notes
 
 - Uses local `gemma4:26b` model
-- Gemma 4 thinking is enabled in `_call_llm` for maximum contextual recall, with `num_predict=81920` so the reasoning phase has enough budget to still produce the required JSON response
+- Gemma 4 thinking is enabled by default for maximum contextual recall, with `num_predict=81920` so the reasoning phase has enough budget to still produce the required JSON response. Toggle it via the `think` argument: pass `think=False` to `sanitize_text`/`sanitize_file` for faster, lower-cost passes that skip reasoning (a smaller `num_predict=8192` budget is used in that mode)
 - Supports multi-pass mode for higher accuracy
 - **Self-managing model lifecycle**: if `gemma4:26b` is not already installed, the sanitizer pulls it for the job and then removes it once done (`ollama.delete`) to reclaim disk/VRAM. A model that was **already installed before the run is always kept** — only a model the sanitizer itself brought up is cleaned up. Pass `remove_if_pulled=False` to `sanitize_text`/`sanitize_file` to keep even a freshly-pulled model resident when processing many inputs in a row.
 - **Always emit progress output** during LLM inference (user strongly dislikes silent execution on long-running tasks)

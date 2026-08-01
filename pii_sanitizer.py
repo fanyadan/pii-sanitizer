@@ -47,18 +47,22 @@ Rules:
 - If text has no PII, return the original text with empty list.
 """
 
-def _call_llm(prompt: str, model: str = "gemma4:26b") -> str:
-    """Call local Ollama model and return the response content."""
+def _call_llm(prompt: str, model: str = "gemma4:26b", think: bool = True) -> str:
+    """Call local Ollama model and return the response content.
+
+    When ``think`` is True (default), Gemma's explicit reasoning is enabled for
+    higher recall and a large output budget is used so the thinking does not
+    crowd out the final JSON. When ``think`` is False, reasoning is disabled and
+    a smaller budget is used for faster, cheaper passes.
+    """
     response = ollama.chat(
         model=model,
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": prompt}
         ],
-        # High-recall mode: retain Gemma 4's explicit reasoning and provide a
-        # large output budget so thinking does not consume the final JSON.
-        think=True,
-        options={"temperature": 0.1, "num_predict": 81920}
+        think=think,
+        options={"temperature": 0.1, "num_predict": 81920 if think else 8192}
     )
     return response["message"]["content"].strip()
 
@@ -159,6 +163,7 @@ def sanitize_text(
     multi_pass: int = 3,
     model: str = "gemma4:26b",
     remove_if_pulled: bool = True,
+    think: bool = True,
 ) -> dict[str, Any]:
     """
     Sanitize text by detecting and redacting PII using local LLM.
@@ -170,6 +175,10 @@ def sanitize_text(
     finished, reclaiming disk/VRAM. A model that was already installed before
     the run is always left in place. Set ``remove_if_pulled=False`` to keep even
     a freshly-pulled model resident (e.g. when sanitizing many inputs in a row).
+
+    Reasoning: when ``think`` is True (default), the model's explicit reasoning
+    is enabled for maximum recall. Set ``think=False`` for faster, lower-cost
+    passes that skip reasoning.
     """
     if not text or not text.strip():
         return {"redacted_text": text, "entities_found": []}
@@ -189,7 +198,7 @@ def sanitize_text(
     try:
         for attempt in range(multi_pass):
             try:
-                raw = _call_llm(base_prompt, model=model)
+                raw = _call_llm(base_prompt, model=model, think=think)
                 result = _extract_json(raw)
 
                 entities = result.get("entities_found", [])
