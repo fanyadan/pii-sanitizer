@@ -154,6 +154,76 @@ def test_real_sanitize_handles_no_pii():
     assert result["entities_found"] == []
 
 
+# ------------------------------------------------------------
+# Model lifecycle: only remove what the sanitizer itself pulled
+# ------------------------------------------------------------
+
+
+def _patch_ollama(present):
+    """Stub ollama primitives; return an events dict recording pull/delete."""
+    events = {"pulled": [], "deleted": []}
+    fake_content = (
+        '{"redacted_text": "Contact [NAME].", '
+        '"entities_found": [{"type": "NAME", "original_value": "John Doe"}]}'
+    )
+
+    originals = {
+        "_model_present": pii_sanitizer._model_present,
+        "pull": pii_sanitizer.ollama.pull,
+        "delete": pii_sanitizer.ollama.delete,
+        "chat": pii_sanitizer.ollama.chat,
+    }
+
+    pii_sanitizer._model_present = lambda model: present
+    pii_sanitizer.ollama.pull = lambda model: events["pulled"].append(model)
+    pii_sanitizer.ollama.delete = lambda model: events["deleted"].append(model)
+    pii_sanitizer.ollama.chat = lambda **kwargs: {"message": {"content": fake_content}}
+
+    def restore():
+        pii_sanitizer._model_present = originals["_model_present"]
+        pii_sanitizer.ollama.pull = originals["pull"]
+        pii_sanitizer.ollama.delete = originals["delete"]
+        pii_sanitizer.ollama.chat = originals["chat"]
+
+    return events, restore
+
+
+def test_removes_model_only_when_pulled_by_sanitizer():
+    """A model absent beforehand is pulled, then removed after the job."""
+    events, restore = _patch_ollama(present=False)
+    try:
+        pii_sanitizer.sanitize_text("Contact John Doe.", multi_pass=1)
+    finally:
+        restore()
+
+    assert events["pulled"] == ["gemma4:26b"]
+    assert events["deleted"] == ["gemma4:26b"]
+
+
+def test_keeps_preexisting_model():
+    """A model already installed is never pulled nor removed."""
+    events, restore = _patch_ollama(present=True)
+    try:
+        pii_sanitizer.sanitize_text("Contact John Doe.", multi_pass=1)
+    finally:
+        restore()
+
+    assert events["pulled"] == []
+    assert events["deleted"] == []
+
+
+def test_keeps_pulled_model_when_removal_disabled():
+    """remove_if_pulled=False keeps even a freshly-pulled model resident."""
+    events, restore = _patch_ollama(present=False)
+    try:
+        pii_sanitizer.sanitize_text("Contact John Doe.", multi_pass=1, remove_if_pulled=False)
+    finally:
+        restore()
+
+    assert events["pulled"] == ["gemma4:26b"]
+    assert events["deleted"] == []
+
+
 def main():
     checks = [
         test_exports_few_shot_examples,
@@ -164,6 +234,9 @@ def main():
         test_real_sanitize_text_basic_pii,
         test_real_multi_pass_increases_detection,
         test_real_sanitize_handles_no_pii,
+        test_removes_model_only_when_pulled_by_sanitizer,
+        test_keeps_preexisting_model,
+        test_keeps_pulled_model_when_removal_disabled,
     ]
     failures = 0
 

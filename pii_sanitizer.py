@@ -62,6 +62,60 @@ def _call_llm(prompt: str, model: str = "gemma4:26b") -> str:
     )
     return response["message"]["content"].strip()
 
+def _model_present(model: str) -> bool:
+    """Return True if ``model`` is already installed locally in Ollama."""
+    try:
+        resp = ollama.list()
+    except Exception:
+        # If we can't tell, assume it's present so we never delete a model we
+        # didn't demonstrably bring up ourselves.
+        return True
+
+    models = getattr(resp, "models", None)
+    if models is None and isinstance(resp, dict):
+        models = resp.get("models", [])
+
+    installed = []
+    for m in models or []:
+        name = getattr(m, "model", None) or getattr(m, "name", None)
+        if name is None and isinstance(m, dict):
+            name = m.get("model") or m.get("name")
+        if name:
+            installed.append(name)
+
+    if ":" in model:  # explicit tag → require exact match
+        return model in installed
+    # No tag given → match the repository regardless of tag (e.g. :latest).
+    return any(n == model or n.split(":")[0] == model for n in installed)
+
+def _ensure_model(model: str) -> bool:
+    """Make sure ``model`` is available locally, pulling it if missing.
+
+    Returns True only when this call pulled the model (i.e. it was absent
+    beforehand), so the caller can decide whether cleanup is warranted.
+    """
+    if _model_present(model):
+        return False
+    print(f"[pii-sanitizer] Model '{model}' not found locally; pulling ...", flush=True)
+    ollama.pull(model)
+    print(f"[pii-sanitizer] Model '{model}' pulled.", flush=True)
+    return True
+
+def _remove_model(model: str = "gemma4:26b") -> bool:
+    """Remove the local Ollama model to reclaim disk/VRAM once the job is done.
+
+    Best-effort: failures (e.g. model already absent) are reported but never
+    raised, so cleanup can never mask a successful sanitization result.
+    """
+    try:
+        print(f"[pii-sanitizer] Removing Ollama model '{model}' ...", flush=True)
+        ollama.delete(model)
+        print(f"[pii-sanitizer] Model '{model}' removed.", flush=True)
+        return True
+    except Exception as exc:
+        print(f"[pii-sanitizer] Could not remove model '{model}': {exc}", flush=True)
+        return False
+
 def _extract_json(text: str) -> dict[str, Any]:
     """Robustly extract the first JSON object from LLM output."""
     # Try direct parse first
@@ -100,10 +154,22 @@ def _extract_json(text: str) -> dict[str, Any]:
 
     raise ValueError("Could not parse balanced JSON from LLM output")
 
-def sanitize_text(text: str, multi_pass: int = 3, model: str = "gemma4:26b") -> dict[str, Any]:
+def sanitize_text(
+    text: str,
+    multi_pass: int = 3,
+    model: str = "gemma4:26b",
+    remove_if_pulled: bool = True,
+) -> dict[str, Any]:
     """
     Sanitize text by detecting and redacting PII using local LLM.
     Uses multi-pass strategy (default 3) and merges results for highest recall.
+
+    Model lifecycle: if ``model`` is not already installed in Ollama, it is
+    pulled automatically for this job. When ``remove_if_pulled`` is True
+    (default), a model that *this run* pulled is removed once every pass has
+    finished, reclaiming disk/VRAM. A model that was already installed before
+    the run is always left in place. Set ``remove_if_pulled=False`` to keep even
+    a freshly-pulled model resident (e.g. when sanitizing many inputs in a row).
     """
     if not text or not text.strip():
         return {"redacted_text": text, "entities_found": []}
@@ -113,40 +179,52 @@ def sanitize_text(text: str, multi_pass: int = 3, model: str = "gemma4:26b") -> 
 
     base_prompt = f"{FEW_SHOT_EXAMPLES}\n\nNow process this new input:\nInput: \"{text}\"\nOutput:"
 
-    for attempt in range(multi_pass):
-        try:
-            raw = _call_llm(base_prompt, model=model)
-            result = _extract_json(raw)
+    # Bring the model up if needed; only a model we pulled is a cleanup candidate.
+    try:
+        pulled_by_us = _ensure_model(model)
+    except Exception as exc:
+        print(f"[pii-sanitizer] Could not ensure model '{model}': {exc}", flush=True)
+        pulled_by_us = False
 
-            entities = result.get("entities_found", [])
-            redacted = result.get("redacted_text", text)
+    try:
+        for attempt in range(multi_pass):
+            try:
+                raw = _call_llm(base_prompt, model=model)
+                result = _extract_json(raw)
 
-            # Dedup entities by original_value
-            seen = {e["original_value"] for e in all_entities}
-            for ent in entities:
-                if ent.get("original_value") and ent["original_value"] not in seen:
-                    all_entities.append(ent)
-                    seen.add(ent["original_value"])
+                entities = result.get("entities_found", [])
+                redacted = result.get("redacted_text", text)
 
-            redacted_versions.append(redacted)
-        except Exception:
-            # On failure, continue to next pass
-            continue
+                # Dedup entities by original_value
+                seen = {e["original_value"] for e in all_entities}
+                for ent in entities:
+                    if ent.get("original_value") and ent["original_value"] not in seen:
+                        all_entities.append(ent)
+                        seen.add(ent["original_value"])
 
-    if not all_entities:
-        return {"redacted_text": text, "entities_found": []}
+                redacted_versions.append(redacted)
+            except Exception:
+                # On failure, continue to next pass
+                continue
 
-    # Final redaction using the union of all discovered entities
-    final_redacted = text
-    for ent in sorted(all_entities, key=lambda x: -len(x["original_value"])):  # longest first
-        placeholder = f"[{ent['type']}]"
-        final_redacted = final_redacted.replace(ent["original_value"], placeholder)
+        if not all_entities:
+            return {"redacted_text": text, "entities_found": []}
 
-    return {
-        "redacted_text": final_redacted,
-        "entities_found": all_entities,
-        "passes_completed": len(redacted_versions)
-    }
+        # Final redaction using the union of all discovered entities
+        final_redacted = text
+        for ent in sorted(all_entities, key=lambda x: -len(x["original_value"])):  # longest first
+            placeholder = f"[{ent['type']}]"
+            final_redacted = final_redacted.replace(ent["original_value"], placeholder)
+
+        return {
+            "redacted_text": final_redacted,
+            "entities_found": all_entities,
+            "passes_completed": len(redacted_versions)
+        }
+    finally:
+        # The sanitizer job is done — free the model only if we brought it up.
+        if remove_if_pulled and pulled_by_us:
+            _remove_model(model)
 
 def sanitize_file(input_path: str, output_path: str | None = None, **kwargs) -> dict[str, Any]:
     """Sanitize a text file."""
