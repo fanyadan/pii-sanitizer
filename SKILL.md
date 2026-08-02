@@ -16,6 +16,7 @@ This version features a significantly enhanced system prompt covering sensitive 
 ## Key Improvements in v4.0
 
 - Covers 10 major categories of sensitive data worldwide
+- Explicitly treats medical age, sex/gender, clinical findings, measurements, diagnoses, and treatment details as sensitive values, even without a direct identifier
 - Explicit guidance on **re-identification risk**
 - Supports GDPR, CCPA, PIPEDA, LGPD, PDPA, POPIA and other frameworks
 - Conservative approach with clear decision rules

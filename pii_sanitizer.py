@@ -32,7 +32,8 @@ Detect globally and across languages, including Chinese documents:
 - Contact/location: phone and fax numbers, emails, postal and residential addresses, postcodes, GPS coordinates.
 - Financial and transaction data: bank/card/account/IBAN numbers, bank and branch names when tied to a transaction, account-holder and payer/payee names, balances, salaries, prices and transaction amounts, currencies, payment details, routing/SWIFT/BIC codes.
 - Financial-document identifiers: receipt/invoice/order/transaction/reference/serial/customer/merchant/teller/batch/voucher numbers, timestamps, dates, QR/barcode payload text, verification codes, purpose/remarks/memos that can identify a person or transaction.
-- Healthcare, insurance, legal, employment, education, telecom and government identifiers, records, case numbers, policy/claim numbers, credentials and access tokens.
+- Healthcare and medical data: patient names/IDs, age, date of birth, sex/gender, diagnoses, symptoms, measurements, test/imaging findings, medications, procedures, treatment plans, appointment/admission/discharge dates, provider/facility names, insurance details, and any other values from a private medical record. Treat age + sex/gender and clinical findings as sensitive even when direct identifiers are absent.
+- Insurance, legal, employment, education, telecom and government identifiers, records, case numbers, policy/claim numbers, credentials and access tokens.
 - Digital identifiers: IP/MAC addresses, device IDs, cookie/session IDs, URLs containing identifiers, API keys, authentication secrets.
 - Organizations when they identify an employer, customer, payer/payee, account owner, counterparty, school, care provider, or otherwise enable re-identification.
 - Any quasi-identifier or rare combination that could identify a person, account, transaction, or private record when combined with other fields.
@@ -202,10 +203,15 @@ def sanitize_text(
         pulled_by_us = False
 
     try:
-        for attempt in range(multi_pass):
+        successful_passes = 0
+        total_attempts = 0
+        max_attempts = max(multi_pass * 3, multi_pass)
+        while successful_passes < multi_pass and total_attempts < max_attempts:
+            total_attempts += 1
+            pass_number = successful_passes + 1
             print(
-                f"[pii-sanitizer] Pass {attempt + 1}/{multi_pass} started "
-                f"(model={model}, think={think})...",
+                f"[pii-sanitizer] Pass {pass_number}/{multi_pass} started "
+                f"(attempt={total_attempts}/{max_attempts}, model={model}, think={think})...",
                 flush=True,
             )
             try:
@@ -223,19 +229,25 @@ def sanitize_text(
                         seen.add(ent["original_value"])
 
                 redacted_versions.append(redacted)
+                successful_passes += 1
                 print(
-                    f"[pii-sanitizer] Pass {attempt + 1}/{multi_pass} completed; "
+                    f"[pii-sanitizer] Pass {successful_passes}/{multi_pass} completed; "
                     f"cumulative unique findings={len(all_entities)}.",
                     flush=True,
                 )
             except Exception as exc:
                 print(
-                    f"[pii-sanitizer] Pass {attempt + 1}/{multi_pass} failed: "
-                    f"{type(exc).__name__}; continuing.",
+                    f"[pii-sanitizer] Attempt {total_attempts}/{max_attempts} failed: "
+                    f"{type(exc).__name__}; retrying until {multi_pass} successful passes complete.",
                     flush=True,
                 )
-                # On failure, continue to next pass
                 continue
+
+        if successful_passes < multi_pass:
+            raise RuntimeError(
+                f"Only {successful_passes}/{multi_pass} sanitizer passes completed "
+                f"after {total_attempts} attempts"
+            )
 
         if not all_entities:
             return {
