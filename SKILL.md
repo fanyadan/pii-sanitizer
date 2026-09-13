@@ -1,12 +1,12 @@
 ---
 name: pii-sanitizer
-description: High-accuracy PII redaction using local LLM (gemma4:26b) with comprehensive global sector coverage.
+description: High-accuracy PII redaction using a configurable local LLM (default qwen3.8:27b) with comprehensive global sector coverage.
 version: 4.0.0
 author: Hermes Agent
 platforms: [linux, macos, windows]
 metadata:
   hermes:
-    tags: [pii, privacy, redaction, llm, gemma, security, sanitization, global]
+    tags: [pii, privacy, redaction, llm, ollama, security, sanitization, global]
 ---
 
 # PII Sanitizer Skill (Global v4.0)
@@ -50,10 +50,10 @@ print(result["redacted_text"])
 
 ## Notes
 
-- Uses local `gemma4:26b` model
-- Gemma 4 thinking is enabled by default for maximum contextual recall, with `num_predict=81920` so the reasoning phase has enough budget to still produce the required JSON response. Toggle it via the `think` argument: pass `think=False` to `sanitize_text`/`sanitize_file` for faster, lower-cost passes that skip reasoning (a smaller `num_predict=8192` budget is used in that mode)
+- Uses a local Ollama model, resolved as: `model=` argument > `PII_SANITIZER_MODEL` env var > `pii_sanitizer.DEFAULT_MODEL` (currently `qwen3.8:27b`, also settable at runtime with `pii_sanitizer.set_default_model(...)`). No model name is hard-coded at the call sites
+- Model thinking is enabled by default for maximum contextual recall, with `num_predict=81920` so the reasoning phase has enough budget to still produce the required JSON response. Toggle it via the `think` argument: pass `think=False` to `sanitize_text`/`sanitize_file` for faster, lower-cost passes that skip reasoning (a smaller `num_predict=8192` budget is used in that mode)
 - Supports multi-pass mode for higher accuracy
-- **Self-managing model lifecycle**: if `gemma4:26b` is not already installed, the sanitizer pulls it for the job and then removes it once done (`ollama.delete`) to reclaim disk/VRAM. A model that was **already installed before the run is always kept** — only a model the sanitizer itself brought up is cleaned up. Pass `remove_if_pulled=False` to `sanitize_text`/`sanitize_file` to keep even a freshly-pulled model resident when processing many inputs in a row.
+- **Self-managing model lifecycle**: if the resolved model is not already installed, the sanitizer pulls it for the job and then removes it once done (`ollama.delete`) to reclaim disk/VRAM. A model that was **already installed before the run is always kept** — only a model the sanitizer itself brought up is cleaned up. Pass `remove_if_pulled=False` to `sanitize_text`/`sanitize_file` to keep even a freshly-pulled model resident when processing many inputs in a row.
 - **Always emit progress output** during LLM inference (user strongly dislikes silent execution on long-running tasks)
 - Runs 100% locally with no data leaving your system
 - Recommended for high-stakes or regulated environments

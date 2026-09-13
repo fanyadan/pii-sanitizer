@@ -2,7 +2,7 @@
 """
 Tests for the pii-sanitizer skill.
 Includes both prompt contract checks and real functional verification
-using the live local LLM (gemma4:26b) with multi-pass strategy.
+using the live local LLM (see pii_sanitizer.resolve_model) with multi-pass strategy.
 """
 
 import json
@@ -196,8 +196,8 @@ def test_removes_model_only_when_pulled_by_sanitizer():
     finally:
         restore()
 
-    assert events["pulled"] == ["gemma4:26b"]
-    assert events["deleted"] == ["gemma4:26b"]
+    assert events["pulled"] == [pii_sanitizer.resolve_model()]
+    assert events["deleted"] == [pii_sanitizer.resolve_model()]
 
 
 def test_keeps_preexisting_model():
@@ -220,7 +220,7 @@ def test_keeps_pulled_model_when_removal_disabled():
     finally:
         restore()
 
-    assert events["pulled"] == ["gemma4:26b"]
+    assert events["pulled"] == [pii_sanitizer.resolve_model()]
     assert events["deleted"] == []
 
 

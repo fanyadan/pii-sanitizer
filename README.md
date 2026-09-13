@@ -1,6 +1,6 @@
 # pii-sanitizer
 
-High-accuracy PII redaction powered by **local LLM (gemma4:26b)** with comprehensive coverage across all major global sectors and regulatory frameworks.
+High-accuracy PII redaction powered by a **local LLM (default `qwen3.8:27b`)** with comprehensive coverage across all major global sectors and regulatory frameworks.
 
 ## Features
 
@@ -69,13 +69,25 @@ result = sanitize_text(
 
 ## Configuration
 
-```python
-from pii_sanitizer import PIISanitizer
+The model is not hard-coded. It is resolved in this order:
 
-sanitizer = PIISanitizer(
-    model="gemma4:26b",      # Local Ollama model
-    max_retries=3            # Retries on JSON parsing failure
-)
+1. the `model=` argument
+2. the `PII_SANITIZER_MODEL` environment variable
+3. `pii_sanitizer.DEFAULT_MODEL` (currently `qwen3.8:27b`)
+
+```bash
+# Option 1 — environment variable (no code change)
+export PII_SANITIZER_MODEL=qwen3.8:27b
+```
+
+```python
+# Option 2 — per call
+from pii_sanitizer import sanitize_text
+result = sanitize_text(text, model="qwen3.8:27b")
+
+# Option 3 — process-wide default at runtime
+import pii_sanitizer
+pii_sanitizer.set_default_model("qwen3.8:27b")
 ```
 
 ## Output Structure
@@ -99,11 +111,11 @@ sanitizer = PIISanitizer(
 
 - Python ≥ 3.10
 - `ollama` Python package
-- Local model `gemma4:26b` available via Ollama
+- A local Ollama model (default `qwen3.8:27b`)
 
 ```bash
 pip install ollama
-ollama pull gemma4:26b
+ollama pull qwen3.8:27b   # or whatever PII_SANITIZER_MODEL points at
 ```
 
 ## License

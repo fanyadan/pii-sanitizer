@@ -1,13 +1,32 @@
 #!/usr/bin/env python3
 """
-pii-sanitizer: High-accuracy PII redaction using local LLM (gemma4:26b)
+pii-sanitizer: High-accuracy PII redaction using a local Ollama LLM
 with multi-pass strategy for maximum detection accuracy.
+
+The model is never hard-coded at the call sites. It resolves, in order:
+1. the ``model=`` argument passed to ``sanitize_text``/``sanitize_file``
+2. the ``PII_SANITIZER_MODEL`` environment variable
+3. ``DEFAULT_MODEL`` (also settable at runtime via ``set_default_model``)
 """
 
 import json
+import os
 import re
 import ollama
 from typing import Any
+
+#: Fallback model used when neither an explicit argument nor the
+#: PII_SANITIZER_MODEL environment variable supplies one.
+DEFAULT_MODEL = "qwen3.8:27b"
+
+def set_default_model(model: str) -> None:
+    """Change the process-wide default model at runtime."""
+    global DEFAULT_MODEL
+    DEFAULT_MODEL = model
+
+def resolve_model(model: str | None = None) -> str:
+    """Resolve the model to use: argument > env var > DEFAULT_MODEL."""
+    return model or os.environ.get("PII_SANITIZER_MODEL") or DEFAULT_MODEL
 
 FEW_SHOT_EXAMPLES = """
 Example 1:
@@ -54,16 +73,16 @@ Rules:
 - If text has no PII or sensitive/linkable data, return the original text with an empty list.
 """
 
-def _call_llm(prompt: str, model: str = "gemma4:26b", think: bool = True) -> str:
+def _call_llm(prompt: str, model: str | None = None, think: bool = True) -> str:
     """Call local Ollama model and return the response content.
 
-    When ``think`` is True (default), Gemma's explicit reasoning is enabled for
-    higher recall and a large output budget is used so the thinking does not
+    When ``think`` is True (default), the model's explicit reasoning is enabled
+    for higher recall and a large output budget is used so the thinking does not
     crowd out the final JSON. When ``think`` is False, reasoning is disabled and
     a smaller budget is used for faster, cheaper passes.
     """
     response = ollama.chat(
-        model=model,
+        model=resolve_model(model),
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": prompt}
@@ -112,12 +131,13 @@ def _ensure_model(model: str) -> bool:
     print(f"[pii-sanitizer] Model '{model}' pulled.", flush=True)
     return True
 
-def _remove_model(model: str = "gemma4:26b") -> bool:
+def _remove_model(model: str | None = None) -> bool:
     """Remove the local Ollama model to reclaim disk/VRAM once the job is done.
 
     Best-effort: failures (e.g. model already absent) are reported but never
     raised, so cleanup can never mask a successful sanitization result.
     """
+    model = resolve_model(model)
     try:
         print(f"[pii-sanitizer] Removing Ollama model '{model}' ...", flush=True)
         ollama.delete(model)
@@ -168,7 +188,7 @@ def _extract_json(text: str) -> dict[str, Any]:
 def sanitize_text(
     text: str,
     multi_pass: int = 3,
-    model: str = "gemma4:26b",
+    model: str | None = None,
     remove_if_pulled: bool = True,
     think: bool = True,
 ) -> dict[str, Any]:
@@ -176,7 +196,10 @@ def sanitize_text(
     Sanitize text by detecting and redacting PII using local LLM.
     Uses multi-pass strategy (default 3) and merges results for highest recall.
 
-    Model lifecycle: if ``model`` is not already installed in Ollama, it is
+    Model selection: ``model`` wins when given; otherwise the
+    ``PII_SANITIZER_MODEL`` environment variable, otherwise ``DEFAULT_MODEL``.
+
+    Model lifecycle: if the resolved model is not already installed in Ollama, it is
     pulled automatically for this job. When ``remove_if_pulled`` is True
     (default), a model that *this run* pulled is removed once every pass has
     finished, reclaiming disk/VRAM. A model that was already installed before
@@ -187,6 +210,8 @@ def sanitize_text(
     is enabled for maximum recall. Set ``think=False`` for faster, lower-cost
     passes that skip reasoning.
     """
+    model = resolve_model(model)
+
     if not text or not text.strip():
         return {"redacted_text": text, "entities_found": []}
 
