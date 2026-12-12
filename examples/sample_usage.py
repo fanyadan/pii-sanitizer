@@ -1,10 +1,10 @@
-from pii_sanitizer import sanitize_text, sanitize_file
+"""Run after pip install . or from the checkout using python -m examples.sample_usage."""
 
-# Basic text
-result = sanitize_text("联系我：13800138000，邮箱 test@company.com，身份证 110101199001011234")
-print(result["redacted_text"])
-print(result["stats"])
+from pii_sanitizer import PIISanitizer
 
-# File mode
-result = sanitize_file("input.log", output_path="sanitized.log")
-print("Written to:", result["output_file"])
+case = PIISanitizer(mode="rules")
+first = case.sanitize_text("host=hana01 NFS: server 192.0.2.23 not responding")
+second = case.sanitize_text("host=hana02 NFS: server 192.0.2.23 not responding")
+print(first["redacted_text"])
+print(second["redacted_text"])
+print(second["stats"])

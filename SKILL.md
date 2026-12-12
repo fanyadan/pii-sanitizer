@@ -1,59 +1,34 @@
 ---
 name: pii-sanitizer
-description: High-accuracy PII redaction using a configurable local LLM (default qwen3.8:27b) with comprehensive global sector coverage.
-version: 4.0.0
-author: Hermes Agent
-platforms: [linux, macos, windows]
-metadata:
-  hermes:
-    tags: [pii, privacy, redaction, llm, ollama, security, sanitization, global]
+description: Redact sensitive details in local UTF-8 support tickets, Linux logs, and configuration snippets before sharing them with AI tools. Use for PII, credentials, private infrastructure and case-specific identifiers.
 ---
 
-# PII Sanitizer Skill (Global v4.0)
+# PII Sanitizer
 
-This version features a significantly enhanced system prompt covering sensitive data across **all major global sectors** and regulatory frameworks.
+Keep original data on the trusted host. Use the complete checkout with
+`pii_sanitizer.py` and `_pii_sanitizer/`. Work from the skill directory with
+Python 3.10 or later. Resolve input and output paths locally.
 
-## Key Improvements in v4.0
+1. Run the sanitizer against a local path before any remote model reads the
+   input. Avoid printing the source, pasting it in tool arguments or returning
+   mapping files. If the source already reached a remote conversation, explain
+   that prior exposure cannot be undone.
+2. Use the default hybrid mode with an approved local Ollama installation.
+   Enable progress on long runs. Use absolute paths in this example.
 
-- Covers 10 major categories of sensitive data worldwide
-- Explicitly treats medical age, sex/gender, clinical findings, measurements, diagnoses, and treatment details as sensitive values, even without a direct identifier
-- Explicit guidance on **re-identification risk**
-- Supports GDPR, CCPA, PIPEDA, LGPD, PDPA, POPIA and other frameworks
-- Conservative approach with clear decision rules
-- Expanded placeholder types for better clarity
+   ```sh
+   python3 -m pii_sanitizer --progress --stats "$input" -o "$output"
+   ```
 
-## Supported Sectors
+3. Stop on any nonzero exit. Never forward a stale file or the original
+   input. Report the generic failure and fix the local setup. Only use
+   `--mode rules` when explicitly selected. It may miss names and context.
+4. For known private names, supply a protected `--terms-file` with one term
+   per line. Use the same protected map for related files when available.
+   Never expose the key, the map or restored text to the agent.
+5. Keep the cleaned text local until approved for sharing. Explain that
+   successful checks cannot prove that all identifiers were removed.
+   Preserve node relationships, timestamps and kernel symbols during review.
 
-- Healthcare & Medical
-- Finance, Banking & Insurance
-- Employment & HR
-- Legal & Criminal Justice
-- Education
-- Government & Public Sector
-- Technology & Digital Services
-- Retail & E-commerce
-- Real Estate
-- Transportation & Logistics
-- Telecommunications
-- Energy & Utilities
-- Media & Entertainment
-- Non-profit & Charity
-
-## Usage
-
-```python
-from pii_sanitizer import sanitize_text, sanitize_file
-
-result = sanitize_text("Patient Elena Rodriguez, SSN 612-34-7890, Salary $125,000")
-print(result["redacted_text"])
-```
-
-## Notes
-
-- Uses a local Ollama model, resolved as: `model=` argument > `PII_SANITIZER_MODEL` env var > `pii_sanitizer.DEFAULT_MODEL` (currently `qwen3.8:27b`, also settable at runtime with `pii_sanitizer.set_default_model(...)`). No model name is hard-coded at the call sites
-- Model thinking is enabled by default for maximum contextual recall, with `num_predict=81920` so the reasoning phase has enough budget to still produce the required JSON response. Toggle it via the `think` argument: pass `think=False` to `sanitize_text`/`sanitize_file` for faster, lower-cost passes that skip reasoning (a smaller `num_predict=8192` budget is used in that mode)
-- Supports multi-pass mode for higher accuracy
-- **Self-managing model lifecycle**: if the resolved model is not already installed, the sanitizer pulls it for the job and then removes it once done (`ollama.delete`) to reclaim disk/VRAM. A model that was **already installed before the run is always kept** — only a model the sanitizer itself brought up is cleaned up. Pass `remove_if_pulled=False` to `sanitize_text`/`sanitize_file` to keep even a freshly-pulled model resident when processing many inputs in a row.
-- **Always emit progress output** during LLM inference (user strongly dislikes silent execution on long-running tasks)
-- Runs 100% locally with no data leaving your system
-- Recommended for high-stakes or regulated environments
+Run `python3 tests/verify.py` for a synthetic offline check. See README.md for
+model setup, size limits, streaming, encrypted case maps and optional adapters.

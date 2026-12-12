@@ -1,112 +1,113 @@
 #!/usr/bin/env python3
-"""
-Smoke verification for the current pii_sanitizer implementation.
+"""Offline smoke test plus a tiny synthetic, exact-span benchmark."""
 
-The module currently provides few-shot prompt examples used by the local LLM
-sanitizer flow. This script validates that the example block remains parseable
-and internally consistent.
-"""
-
+import argparse
 import json
+import re
 import sys
+import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
-from pii_sanitizer import FEW_SHOT_EXAMPLES
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from _pii_sanitizer.detect import TOKEN
+from pii_sanitizer import PIISanitizer, SanitizationError
+
+# Braces mark sensitive substrings. Contextual examples probe the limits of rules.
+SAMPLES = (
+    "Jan  3 20:31:07 {db-prod-01} kernel: NFS: server {192.0.2.80} not responding",
+    "Jan  3 20:31:13 {db-prod-02} kernel: NFS: server {192.0.2.80} OK",
+    "host={storage-03} peer={rack2.internal.example} port=2049",
+    "From /home/{test-user}/logs to /Users/{test-user}/Downloads",
+    "sshd: login={alice} ip={203.0.113.17} mac={02:11:22:33:44:55}",
+    "route {2001:db8:a::42}/64 via {fe80::1}%eth0",
+    "Serial Number: {SYNTH1234} UUID={beef0000-1111-4222-8333-aabbccddeeff}",
+    "Contact {qa+case17@example.org}, tel {+1 (202) 555-0128}",
+    "客户联络方式为{13800138000}，员工工号={FAKE-001}",
+    "SSN {111-22-3333}, card {4111 1111 1111 1111}",
+    "password='{example with spaces}' api_key={dummy-demo-value}",
+    "Authorization: Bearer {this-is-a-test-value}",
+    "postgres://{operator:dummy}@{db.example.org}:5432/db",
+    "MRN: {TEST-0042} policy_id={POL-001}",
+    "The customer {Ada Example} works for {Northwind Testing}.",
+    "请联系项目负责人{王小明}确认维护窗口。",
+    "Our internal project is named {Blue Orchard}.",
+    "Linux 6.4.0-150600.23.22-default #1 SMP",
+    "RIP: 0010:mempool_free+0x23/0xf0 [driver]",
+    "BUG: soft lockup - CPU#3 stuck for 26s! [kworker/3:1:274]",
+    "systemd[1]: Started user@1000.service",
+    "2026-01-07 03:04:05 INFO pages=65536 free=8GiB",
+    "net.ipv4.tcp_rmem = 4096 131072 6291456",
+    "01:00.0 Ethernet controller: Mellanox Technologies",
+    "nfs4_proc_getattr+0x11/0xc0 [nfsv4]",
+)
 
 
-def extract_output_json():
-    label_pos = FEW_SHOT_EXAMPLES.index("Output:")
-    start = FEW_SHOT_EXAMPLES.index("{", label_pos)
-    depth = 0
-    in_string = False
-    escaped = False
-
-    for index in range(start, len(FEW_SHOT_EXAMPLES)):
-        char = FEW_SHOT_EXAMPLES[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-
-        if char == '"':
-            in_string = True
-        elif char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                return FEW_SHOT_EXAMPLES[start : index + 1]
-
-    raise ValueError("No balanced JSON object found after Output:")
+def annotated(sample):
+    source, gold = "", set()
+    for piece in re.split(r"(\{[^{}]+\})", sample):
+        if piece.startswith("{"):
+            piece = piece[1:-1]
+            gold.add((len(source), len(source) + len(piece)))
+        source += piece
+    return source, gold
 
 
-def extract_input_text():
-    marker = 'Input: "'
-    start = FEW_SHOT_EXAMPLES.index(marker) + len(marker)
-    end = FEW_SHOT_EXAMPLES.index('"', start)
-    return FEW_SHOT_EXAMPLES[start:end]
+def predicted(case, clean):
+    hits = set()
+    source_pos = cursor = 0
+    for token in TOKEN.finditer(clean):
+        source_pos += token.start() - cursor
+        value = case.restore_text(token[0])
+        hits.add((source_pos, source_pos + len(value)))
+        source_pos += len(value)
+        cursor = token.end()
+    return hits
 
 
-def validate_example():
-    errors = []
-    source = extract_input_text()
-    output = json.loads(extract_output_json())
-    entities = output.get("entities_found")
-    redacted_text = output.get("redacted_text", "")
-
-    if not isinstance(redacted_text, str) or not redacted_text:
-        errors.append("redacted_text must be a non-empty string")
-    if not isinstance(entities, list) or not entities:
-        errors.append("entities_found must be a non-empty list")
-        return errors, output
-
-    for index, entity in enumerate(entities, start=1):
-        entity_type = entity.get("type")
-        original_value = entity.get("original_value")
-        if not entity_type or not original_value:
-            errors.append(f"entity {index} must include type and original_value")
-            continue
-
-        if original_value not in source:
-            errors.append(f"{original_value!r} is not present in the example input")
-        if original_value in redacted_text:
-            errors.append(f"{original_value!r} is still present in redacted_text")
-        if f"[{entity_type}]" not in redacted_text:
-            errors.append(f"[{entity_type}] placeholder missing from redacted_text")
-
-    return errors, output
+def benchmark(**options):
+    tp = fp = fn = controls = changed = 0
+    started = time.perf_counter()
+    for sample in SAMPLES:
+        text, gold = annotated(sample)
+        case = PIISanitizer(**options)
+        clean = case.sanitize_text(text)["redacted_text"]
+        if case.restore_text(clean) != text:
+            raise SanitizationError("Round trip failed")
+        actual = predicted(case, clean)
+        tp += len(actual & gold)
+        fp += len(actual - gold)
+        fn += len(gold - actual)
+        if not gold:
+            controls += 1
+            changed += int(text != clean)
+    return {
+        "samples": len(SAMPLES),
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "precision": round(tp / max(1, tp + fp), 4),
+        "recall": round(tp / max(1, tp + fn), 4),
+        "controls": controls,
+        "changed_controls": changed,
+        "seconds": round(time.perf_counter() - started, 3),
+    }
 
 
 def main():
-    print("=" * 60)
-    print("pii-sanitizer Verification")
-    print("=" * 60)
-    print("Mode: prompt examples for local-LLM sanitization")
-
-    try:
-        errors, output = validate_example()
-    except Exception as exc:
-        print(f"FAIL: could not parse FEW_SHOT_EXAMPLES: {exc}")
-        return 1
-
-    print(f"Entities in example: {len(output['entities_found'])}")
-    for entity in output["entities_found"]:
-        print(f"  - {entity['type']}: {entity['original_value']}")
-
-    if errors:
-        print("\nValidation errors:")
-        for error in errors:
-            print(f"  - {error}")
-        return 1
-
-    print("\nVerification complete: FEW_SHOT_EXAMPLES is valid.")
-    return 0
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=["rules", "hybrid"], default="rules")
+    parser.add_argument("--passes", type=int, default=3)
+    parser.add_argument("--ner-model")
+    opts = parser.parse_args()
+    case = PIISanitizer(mode="rules")
+    safe = case.sanitize_text("user=Li kernel=Linux token=sample-only")
+    if safe["redacted_text"] != "user=[USER_001] kernel=Linux token=[SECRET_001]":
+        raise SystemExit("Offline smoke test failed")
+    results = benchmark(mode=opts.mode, multi_pass=opts.passes, ner_model=opts.ner_model)
+    print(json.dumps({"mode": opts.mode, **results}, indent=2))
+    print("Synthetic exact-span diagnostics only. Review false negatives before sharing data.")
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

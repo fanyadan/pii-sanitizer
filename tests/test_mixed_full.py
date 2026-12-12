@@ -1,263 +1,328 @@
-#!/usr/bin/env python3
-"""
-Tests for the pii-sanitizer skill.
-Includes both prompt contract checks and real functional verification
-using the live local LLM (see pii_sanitizer.resolve_model) with multi-pass strategy.
-"""
+"""Regression tests for the complete processing path. No network by default."""
 
 import json
+import os
+import subprocess
 import sys
-from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent))
-import pii_sanitizer
+import pytest
 
+from _pii_sanitizer import detect, local
+from pii_sanitizer import (
+    PIISanitizer,
+    SanitizationError,
+    sanitize_file,
+    sanitize_text,
+    send_redacted,
+)
 
-def _balanced_json_after(label, text):
-    label_pos = text.index(label)
-    start = text.index("{", label_pos)
-    depth = 0
-    in_string = False
-    escaped = False
-
-    for index in range(start, len(text)):
-        char = text[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-            continue
-
-        if char == '"':
-            in_string = True
-        elif char == "{":
-            depth += 1
-        elif char == "}":
-            depth -= 1
-            if depth == 0:
-                return text[start : index + 1]
-
-    raise ValueError(f"No balanced JSON object found after {label!r}")
+RAW = "Ada Example <ada@example.org>"
+EMPTY = '{"entities":[]}'
 
 
-def _example_input():
-    marker = 'Input: "'
-    start = pii_sanitizer.FEW_SHOT_EXAMPLES.index(marker) + len(marker)
-    end = pii_sanitizer.FEW_SHOT_EXAMPLES.index('"', start)
-    return pii_sanitizer.FEW_SHOT_EXAMPLES[start:end]
-
-
-def _example_output():
-    raw_json = _balanced_json_after("Output:", pii_sanitizer.FEW_SHOT_EXAMPLES)
-    return json.loads(raw_json)
-
-
-def test_exports_few_shot_examples():
-    assert isinstance(pii_sanitizer.FEW_SHOT_EXAMPLES, str)
-    assert "Example 1:" in pii_sanitizer.FEW_SHOT_EXAMPLES
-    assert "Input:" in pii_sanitizer.FEW_SHOT_EXAMPLES
-    assert "Output:" in pii_sanitizer.FEW_SHOT_EXAMPLES
-
-
-def test_example_output_is_valid_json_with_expected_schema():
-    output = _example_output()
-
-    assert set(output) == {"redacted_text", "entities_found"}
-    assert isinstance(output["redacted_text"], str)
-    assert isinstance(output["entities_found"], list)
-    assert output["entities_found"]
-
-    for entity in output["entities_found"]:
-        assert set(entity) == {"type", "original_value"}
-        assert isinstance(entity["type"], str)
-        assert isinstance(entity["original_value"], str)
-        assert entity["type"]
-        assert entity["original_value"]
-
-
-def test_example_entities_match_input_and_redacted_text():
-    source = _example_input()
-    output = _example_output()
-    redacted_text = output["redacted_text"]
-
-    for entity in output["entities_found"]:
-        placeholder = f"[{entity['type']}]"
-        assert entity["original_value"] in source
-        assert entity["original_value"] not in redacted_text
-        assert placeholder in redacted_text
-
-
-def test_example_keeps_current_sensitive_categories():
-    output = _example_output()
-    entity_types = {entity["type"] for entity in output["entities_found"]}
-
-    assert entity_types == {
-        "EMPLOYEE_ID",
-        "NAME",
-        "SALARY",
-        "SSN",
-        "BANK_ACCOUNT",
-    }
-
-
-# ============================================================
-# REAL FUNCTIONAL TESTS - These actually exercise the skill
-# ============================================================
-
-
-def test_real_sanitize_text_basic_pii():
-    """Verify sanitize_text actually redacts real PII using the LLM."""
-    sample = "Contact John Doe at john.doe@acme.com or call 555-123-4567. SSN is 987-65-4321."
-
-    result = pii_sanitizer.sanitize_text(sample, multi_pass=2)
-
-    assert "redacted_text" in result
-    assert "entities_found" in result
-    assert len(result["entities_found"]) >= 3  # at least name, email, phone, ssn
-
-    redacted = result["redacted_text"]
-    assert "John Doe" not in redacted
-    assert "john.doe@acme.com" not in redacted
-    assert "555-123-4567" not in redacted
-    assert "987-65-4321" not in redacted
-
-    # Placeholders should appear
-    assert "[NAME]" in redacted or any("[NAME" in e["type"] for e in result["entities_found"])
-    assert any("EMAIL" in e["type"] for e in result["entities_found"])
-
-
-def test_real_multi_pass_increases_detection():
-    """Confirm multi_pass=3 discovers at least as many entities as single pass."""
-    sample = (
-        "Patient: Maria Garcia, DOB 03/15/1985, "
-        "Policy #HLTH-88421, Employer: TechCorp Inc, "
-        "Direct deposit to IBAN DE89 3704 0044 0532 0130 00"
+def evidence(*pairs):
+    return json.dumps(
+        {"entities": [{"type": kind, "original_value": value} for kind, value in pairs]}
     )
 
-    single = pii_sanitizer.sanitize_text(sample, multi_pass=1)
-    multi = pii_sanitizer.sanitize_text(sample, multi_pass=3)
 
-    assert len(multi["entities_found"]) >= len(single["entities_found"])
-    assert multi.get("passes_completed", 0) == 3 or len(multi["entities_found"]) > 0
+@pytest.fixture
+def model(monkeypatch):
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    responses = []
+    calls = []
+
+    def post(path, body):
+        calls.append((path, body))
+        if path == "/api/show":
+            return {"model_info": {"general.architecture": "gemma4"}}
+        response = responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        if isinstance(response, dict):
+            return response
+        return {"message": {"content": response}, "done": True, "done_reason": "stop"}
+
+    monkeypatch.setattr(local, "_post", post)
+    return responses, calls
 
 
-def test_real_sanitize_handles_no_pii():
-    """Non-sensitive text should remain unchanged with zero entities."""
-    sample = "The quarterly revenue increased by 12 percent this quarter."
+@pytest.mark.parametrize(
+    "bad",
+    [
+        TimeoutError(RAW),
+        OSError(RAW),
+        "",
+        "not-json",
+        "[]",
+        "null",
+        "{}",
+        "   ",
+        '{"entities":null}',
+        '{"entities":[],"entities":[]}',
+        '{"entities":[null]}',
+        '{"redacted_text":"[NAME]"}',
+        '{"entities":[],"extra":"raw"}',
+        '{"entities":[{"type":"NAME"}]}',
+        evidence(("NAME", "Absent")),
+        evidence(("NAME", "")),
+        evidence(("NAME", 42)),
+        evidence(("Ada Example", "Ada")),
+        evidence(("PHONE", "+12025550100")),
+        {"done": True, "done_reason": "length", "message": {"content": EMPTY}},
+        {"done": False, "done_reason": "stop", "message": {"content": EMPTY}},
+    ],
+)
+def test_exhausted_pass_blocks_files_and_egress(bad, model, tmp_path):
+    source, target = tmp_path / "in", tmp_path / "out"
+    source.write_text(RAW)
+    target.write_text("previously verified")
+    responses, _ = model
+    responses.extend([bad, bad, bad])
+    with pytest.raises(SanitizationError) as err:
+        sanitize_file(source, target, max_retries=0)
+    assert RAW not in str(err.value)
+    assert target.read_text() == "previously verified"
+    assert set(tmp_path.iterdir()) == {source, target}
+    released = []
+    with pytest.raises(SanitizationError):
+        send_redacted(RAW, released.append, max_retries=0)
+    assert not released
 
-    result = pii_sanitizer.sanitize_text(sample, multi_pass=1)
 
-    assert result["redacted_text"] == sample
+def test_no_service_does_not_pass_as_clean(monkeypatch, tmp_path):
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+
+    def offline(*args, **kwargs):
+        raise ConnectionRefusedError(RAW)
+
+    monkeypatch.setattr(local, "_post", offline)
+    src, dst = tmp_path / "in", tmp_path / "out"
+    src.write_text("The kernel stopped")
+    with pytest.raises(SanitizationError, match="unavailable"):
+        sanitize_file(src, dst)
+    assert not dst.exists()
+
+
+def test_only_verified_empty_response_can_be_clean(model):
+    model[0].extend([EMPTY] * 3)
+    result = sanitize_text("The kernel stopped")
+    assert result["status"] == "ok" and result["passes_completed"] == 3
+    assert result["redacted_text"] == "The kernel stopped"
     assert result["entities_found"] == []
 
 
-# ------------------------------------------------------------
-# Model lifecycle: only remove what the sanitizer itself pulled
-# ------------------------------------------------------------
+def test_critical_pass_failure_after_partial_detection(model):
+    model[0].extend([evidence(("NAME", "Ada Example")), TimeoutError()])
+    with pytest.raises(SanitizationError):
+        sanitize_text(RAW, max_retries=0)
 
 
-def _patch_ollama(present):
-    """Stub ollama primitives; return an events dict recording pull/delete."""
-    events = {"pulled": [], "deleted": []}
-    fake_content = (
-        '{"redacted_text": "Contact [NAME].", '
-        '"entities_found": [{"type": "NAME", "original_value": "John Doe"}]}'
+def test_hybrid_union_retry_and_public_contract(model):
+    responses, calls = model
+    responses.extend(
+        [
+            "broken",
+            evidence(("NAME", "Ada Example")),
+            evidence(("COMPANY", "Example")),
+            evidence(("PROJECT", "Delta")),
+            EMPTY,
+        ]
     )
-
-    originals = {
-        "_model_present": pii_sanitizer._model_present,
-        "pull": pii_sanitizer.ollama.pull,
-        "delete": pii_sanitizer.ollama.delete,
-        "chat": pii_sanitizer.ollama.chat,
-    }
-
-    pii_sanitizer._model_present = lambda model: present
-    pii_sanitizer.ollama.pull = lambda model: events["pulled"].append(model)
-    pii_sanitizer.ollama.delete = lambda model: events["deleted"].append(model)
-    pii_sanitizer.ollama.chat = lambda **kwargs: {"message": {"content": fake_content}}
-
-    def restore():
-        pii_sanitizer._model_present = originals["_model_present"]
-        pii_sanitizer.ollama.pull = originals["pull"]
-        pii_sanitizer.ollama.delete = originals["delete"]
-        pii_sanitizer.ollama.chat = originals["chat"]
-
-    return events, restore
+    progress = []
+    text = RAW + " joined Delta"
+    result = sanitize_text(text, progress=progress.append)
+    assert result["redacted_text"] == "[NAME_001] <[EMAIL_001]> joined [PROJECT_001]"
+    assert result["passes_completed"] == 3
+    assert len(progress) == 5
+    assert len({item[1]["messages"][0]["content"] for item in calls[1:]}) == 3
+    for secret in ["Ada", "ada@", "Delta", "original_value"]:
+        assert secret not in json.dumps(result) + str(progress)
+    assert result["stats"]["total_entities"] == 3
+    assert calls[0] == ("/api/show", {"model": "gemma4:26b"})
+    assert calls[1][1]["format"]["required"] == ["entities"]
+    assert json.loads(calls[1][1]["messages"][1]["content"]) == text
 
 
-def test_removes_model_only_when_pulled_by_sanitizer():
-    """A model absent beforehand is pulled, then removed after the job."""
-    events, restore = _patch_ollama(present=False)
-    try:
-        pii_sanitizer.sanitize_text("Contact John Doe.", multi_pass=1)
-    finally:
-        restore()
-
-    assert events["pulled"] == [pii_sanitizer.resolve_model()]
-    assert events["deleted"] == [pii_sanitizer.resolve_model()]
+def test_literal_boundaries(model):
+    model[0].append(evidence(("NAME", "Li")))
+    out = sanitize_text("Li said Linux and Linus", multi_pass=1)
+    assert out["redacted_text"] == "[NAME_001] said Linux and Linus"
 
 
-def test_keeps_preexisting_model():
-    """A model already installed is never pulled nor removed."""
-    events, restore = _patch_ollama(present=True)
-    try:
-        pii_sanitizer.sanitize_text("Contact John Doe.", multi_pass=1)
-    finally:
-        restore()
-
-    assert events["pulled"] == []
-    assert events["deleted"] == []
+def test_normalized_model_value_is_not_accepted(model):
+    model[0].append(evidence(("PHONE", "+12025550100")))
+    with pytest.raises(SanitizationError):
+        sanitize_text("Call +1 (202) 555-0100", multi_pass=1, max_retries=0)
 
 
-def test_keeps_pulled_model_when_removal_disabled():
-    """remove_if_pulled=False keeps even a freshly-pulled model resident."""
-    events, restore = _patch_ollama(present=False)
-    try:
-        pii_sanitizer.sanitize_text("Contact John Doe.", multi_pass=1, remove_if_pulled=False)
-    finally:
-        restore()
-
-    assert events["pulled"] == [pii_sanitizer.resolve_model()]
-    assert events["deleted"] == []
+def test_no_model_in_rules_mode_and_safe_send(model):
+    delivered = []
+    send_redacted("user=Li kernel=Linux", delivered.append, mode="rules")
+    assert delivered == ["user=[USER_001] kernel=Linux"]
+    assert not model[1]
 
 
-def main():
-    checks = [
-        test_exports_few_shot_examples,
-        test_example_output_is_valid_json_with_expected_schema,
-        test_example_entities_match_input_and_redacted_text,
-        test_example_keeps_current_sensitive_categories,
-        # Real verification tests
-        test_real_sanitize_text_basic_pii,
-        test_real_multi_pass_increases_detection,
-        test_real_sanitize_handles_no_pii,
-        test_removes_model_only_when_pulled_by_sanitizer,
-        test_keeps_preexisting_model,
-        test_keeps_pulled_model_when_removal_disabled,
-    ]
-    failures = 0
+def test_untrusted_configuration_refused(monkeypatch, model):
+    with pytest.raises(ValueError):
+        sanitize_text(RAW, model="gemma4:26b-cloud")
+    monkeypatch.setenv("OLLAMA_HOST", "https://example.invalid")
+    with pytest.raises(SanitizationError):
+        sanitize_text(RAW)
+    assert not model[1]
 
-    print("pii-sanitizer FULL VERIFICATION (prompt + live LLM)")
-    print("=" * 55)
-    for check in checks:
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"multi_pass": 0},
+        {"multi_pass": -1},
+        {"multi_pass": True},
+        {"max_retries": -1},
+        {"mode": "typo"},
+        {"block_bytes": 50000},
+    ],
+)
+def test_bad_options(kwargs):
+    with pytest.raises(ValueError):
+        sanitize_text(RAW, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"model_info": {}},
+        {
+            "model_info": {"general.architecture": "gemma4"},
+            "remote_host": "https://example.invalid",
+        },
+        {"model_info": {"general.architecture": "gemma4"}, "remote_model": "alias"},
+        {"model_info": {"general.architecture": "gemma4"}, "serving_context_length": 2048},
+    ],
+)
+def test_preflight_is_pinned_and_receives_no_data(monkeypatch, content):
+    outbound = []
+    monkeypatch.delenv("OLLAMA_HOST", raising=False)
+
+    class Connection:
+        status = 200
+
+        def __init__(self, host, port, timeout):
+            assert (host, port) == ("127.0.0.1", 11434)
+            assert timeout > 0
+
+        def request(self, method, path, body, headers):
+            outbound.append((method, path, json.loads(body)))
+
+        def getresponse(self):
+            return self
+
+        def read(self, _):
+            return json.dumps(content).encode()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(local.http.client, "HTTPConnection", Connection)
+    with pytest.raises(SanitizationError):
+        sanitize_text(RAW)
+    assert outbound == [("POST", "/api/show", {"model": "gemma4:26b"})]
+
+
+def test_aligned_lookahead_carries_cross_record_matches(model):
+    model[0].extend([evidence(("NAME", "Ada\nExample")), EMPTY])
+    case = PIISanitizer(block_bytes=10, multi_pass=1)
+    result = case.sanitize_text("x Ada\nExample z")
+    assert result["stats"]["blocks"] == 2
+    assert result["redacted_text"] == "x [NAME_001]\n[NAME_002] z"
+    assert case.restore_text(result["redacted_text"]) == "x Ada\nExample z"
+
+
+def test_late_failure_is_atomic(model, tmp_path):
+    model[0].extend([EMPTY, TimeoutError()])
+    source, target = tmp_path / "in", tmp_path / "out"
+    source.write_text("user=Li\nuser=Jo\n")
+    with pytest.raises(SanitizationError):
+        sanitize_file(source, target, block_bytes=10, multi_pass=1, max_retries=0)
+    assert set(tmp_path.iterdir()) == {source}
+
+
+def test_output_verifier_is_independent_of_rules(monkeypatch):
+    monkeypatch.setattr(detect, "rules", lambda text: iter(()))
+    with pytest.raises(SanitizationError, match="Residual"):
+        sanitize_text(RAW, mode="rules")
+
+
+def test_no_raw_release_on_cli_failure():
+    args = [sys.executable, "-m", "pii_sanitizer", "--mode", "rules"]
+    source = ("ok\n" * 23000 + "password=" + RAW + "x" * 70000).encode()
+    proc = subprocess.run(args, input=source, capture_output=True, check=False)
+    assert proc.returncode == 2 and not proc.stdout
+    assert RAW.encode() not in proc.stderr
+
+
+@pytest.mark.live
+@pytest.mark.skipif(os.getenv("PII_TEST_LIVE") != "1", reason="requires local Gemma")
+def test_live_model():
+    result = sanitize_text("My name is Ada Example. Contact ada@example.org.")
+    assert result["passes_completed"] == 3
+    assert "Ada Example" not in json.dumps(result)
+    assert "ada@example.org" not in json.dumps(result)
+    assert any(e["type"] == "NAME" for e in result["entities_found"])
+
+
+def test_independent_address_validation(monkeypatch):
+    monkeypatch.setattr(detect, "rules", lambda text: iter(()))
+    with pytest.raises(SanitizationError, match="Unmasked address"):
+        sanitize_text("Some server 192.0.2.45", mode="rules")
+
+
+def test_real_http_protocol_against_local_fixture(monkeypatch):
+    # Exercise the actual stdlib HTTP client, including its signed-off host and path.
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    requests = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, request))
+            obj = (
+                {"model_info": {"general.architecture": "gemma4"}}
+                if self.path == "/api/show"
+                else {
+                    "message": {"content": evidence(("NAME", "Ada Example"))},
+                    "done": True,
+                    "done_reason": "stop",
+                }
+            )
+            data = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    original = local.http.client.HTTPConnection
+    with HTTPServer(("127.0.0.1", 0), Handler) as httpd:
+
+        def route(host, port, timeout):
+            assert (host, port) == ("127.0.0.1", 11434)
+            return original(host, httpd.server_port, timeout=timeout)
+
+        monkeypatch.delenv("OLLAMA_HOST", raising=False)
+        monkeypatch.setenv("HTTP_PROXY", "http://nonexistent.invalid")
+        monkeypatch.setattr(local.http.client, "HTTPConnection", route)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
         try:
-            check()
-        except Exception as exc:
-            failures += 1
-            print(f"FAIL {check.__name__}: {exc}")
-        else:
-            print(f"PASS {check.__name__}")
-
-    print("=" * 55)
-    if failures:
-        print(f"{failures} check(s) failed")
-        return 1
-    print("All checks passed - skill works correctly")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+            result = sanitize_text(RAW)
+        finally:
+            httpd.shutdown()
+            thread.join()
+    assert result["redacted_text"] == "[NAME_001] <[EMAIL_001]>"
+    assert [path for path, _ in requests] == ["/api/show"] + ["/api/chat"] * 3
+    assert RAW not in str(requests[0])

@@ -1,311 +1,254 @@
 #!/usr/bin/env python3
-"""
-pii-sanitizer: High-accuracy PII redaction using a local Ollama LLM
-with multi-pass strategy for maximum detection accuracy.
+"""Local redaction for UTF-8 text, support cases and Linux diagnostics."""
 
-The model is never hard-coded at the call sites. It resolves, in order:
-1. the ``model=`` argument passed to ``sanitize_text``/``sanitize_file``
-2. the ``PII_SANITIZER_MODEL`` environment variable
-3. ``DEFAULT_MODEL`` (also settable at runtime via ``set_default_model``)
-"""
-
+import io
+import ipaddress
 import json
-import os
 import re
-import ollama
-from typing import Any
+from collections import Counter
+from pathlib import Path
 
-#: Fallback model used when neither an explicit argument nor the
-#: PII_SANITIZER_MODEL environment variable supplies one.
-DEFAULT_MODEL = "qwen3.8:27b"
+from _pii_sanitizer import SanitizationError, detect, local
+from _pii_sanitizer.detect import TOKEN, Span
+from _pii_sanitizer.storage import Mapping, atomic_text
 
-def set_default_model(model: str) -> None:
-    """Change the process-wide default model at runtime."""
-    global DEFAULT_MODEL
-    DEFAULT_MODEL = model
+__all__ = ["PIISanitizer", "SanitizationError", "sanitize_file", "sanitize_text", "send_redacted"]
+# Budget the escaped JSON body, with room for one complete look-ahead record.
+_MAX_BLOCK = 3072
+_MAX_RULE_BLOCK = 64 * 1024
+_ADDRESS = re.compile(r"(?<![a-zA-Z0-9_.])(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![a-zA-Z0-9_]|\.\d)")
+_RESIDUAL = re.compile(
+    r"""(?ix)(?:\b(?:bearer|basic)\s+[a-z0-9._~+/=-]{8,}"""
+    r"""|(?<![a-z0-9._%+-])[a-z0-9._%+-]+@(?!\d+\.service\b)[a-z0-9.-]+\.[a-z]{2,}"""
+    r"""|-----BEGIN[ ]+[A-Z0-9 ]*PRIVATE[ ]KEY-----"""
+    r"""|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b)"""
+)
 
-def resolve_model(model: str | None = None) -> str:
-    """Resolve the model to use: argument > env var > DEFAULT_MODEL."""
-    return model or os.environ.get("PII_SANITIZER_MODEL") or DEFAULT_MODEL
 
-FEW_SHOT_EXAMPLES = """
-Example 1:
-Input: "Employee ID: EMP-88291, Name: Maria Santos, Salary: $92,500, SSN: 234-56-7890, Bank Account: BR56 1234 5678 9012"
-Output: {
-  "redacted_text": "Employee ID: [EMPLOYEE_ID], Name: [NAME], Salary: [SALARY], SSN: [SSN], Bank Account: [BANK_ACCOUNT]",
-  "entities_found": [
-    {"type": "EMPLOYEE_ID", "original_value": "EMP-88291"},
-    {"type": "NAME", "original_value": "Maria Santos"},
-    {"type": "SALARY", "original_value": "$92,500"},
-    {"type": "SSN", "original_value": "234-56-7890"},
-    {"type": "BANK_ACCOUNT", "original_value": "BR56 1234 5678 9012"}
-  ]
-}
-"""
+def _windows(stream, limit):
+    """Emit whole records with one overlapping line. Bound even newline-free reads."""
+    lines = []
+    size = 0
+    while True:
+        line = stream.readline(limit + 1)
+        if not line:
+            break
+        cost = len(json.dumps(line, ensure_ascii=False).encode("utf-8")) - 2
+        if cost > limit:
+            raise SanitizationError("Oversized record. Split it locally at a safe boundary")
+        if "\x00" in line:
+            raise SanitizationError("Binary data is unsupported")
+        if size + cost > limit:
+            yield "".join(lines), line
+            lines, size = [], 0
+        lines.append(line)
+        size += cost
+    if lines:
+        yield "".join(lines), ""
 
-SYSTEM_PROMPT = """You are a high-recall PII and sensitive-document redaction engine. Your ONLY task is to locate every personal, financial, identifying, linkable, confidential, or re-identifying value and replace it with a precise placeholder.
 
-Detect globally and across languages, including Chinese documents:
-- People: names, aliases, signatures, initials, titles, honorifics, usernames, employee/operator names.
-- Government and identity: national IDs, SSN, passports, driver licenses, visas, tax IDs, resident/household IDs, document and certificate numbers.
-- Contact/location: phone and fax numbers, emails, postal and residential addresses, postcodes, GPS coordinates.
-- Financial and transaction data: bank/card/account/IBAN numbers, bank and branch names when tied to a transaction, account-holder and payer/payee names, balances, salaries, prices and transaction amounts, currencies, payment details, routing/SWIFT/BIC codes.
-- Financial-document identifiers: receipt/invoice/order/transaction/reference/serial/customer/merchant/teller/batch/voucher numbers, timestamps, dates, QR/barcode payload text, verification codes, purpose/remarks/memos that can identify a person or transaction.
-- Healthcare and medical data: patient names/IDs, age, date of birth, sex/gender, diagnoses, symptoms, measurements, test/imaging findings, medications, procedures, treatment plans, appointment/admission/discharge dates, provider/facility names, insurance details, and any other values from a private medical record. Treat age + sex/gender and clinical findings as sensitive even when direct identifiers are absent.
-- Insurance, legal, employment, education, telecom and government identifiers, records, case numbers, policy/claim numbers, credentials and access tokens.
-- Digital identifiers: IP/MAC addresses, device IDs, cookie/session IDs, URLs containing identifiers, API keys, authentication secrets.
-- Organizations when they identify an employer, customer, payer/payee, account owner, counterparty, school, care provider, or otherwise enable re-identification.
-- Any quasi-identifier or rare combination that could identify a person, account, transaction, or private record when combined with other fields.
+def _partition(text, boundary, spans):
+    """Carry evidence from look-ahead into the next batch without losing line breaks."""
+    current, pending = [], []
+    for hit in spans:
+        if not 0 <= hit.start < hit.end <= len(text):
+            raise SanitizationError("Invalid source range")
+        if TOKEN.search(text, hit.start, hit.end):
+            raise SanitizationError("Entity intersects a reserved token")
+        for line in re.finditer(r"[^\r\n]+", text[hit.start : hit.end]):
+            start, end = hit.start + line.start(), hit.start + line.end()
+            if start >= boundary:
+                pending.append(Span(start - boundary, end - boundary, hit.kind))
+            else:
+                current.append(Span(start, end, hit.kind))
+    return detect.merge(current, boundary), pending
 
-Output ONLY a single valid JSON object:
-{
-  "redacted_text": "...",
-  "entities_found": [{"type": "...", "original_value": "..."}]
-}
 
-Rules:
-- Maximize recall and be extremely conservative: when in doubt, redact.
-- Inspect every line, label/value pair, header, footer, and repeated field; do not stop after finding obvious entities.
-- Return exact original substrings so they can be located and irreversibly removed from the source document.
-- Include dates, times, amounts, account/reference numbers, names, banks/companies, addresses, and free-text remarks in private financial documents.
-- Use specific placeholders such as [NAME], [ADDRESS], [PHONE], [BANK_ACCOUNT], [TRANSACTION_ID], [AMOUNT], [DATE], [TIME], [TAX_ID], [COMPANY_NAME], [REMARKS].
-- Never leave original sensitive data in redacted_text.
-- If text has no PII or sensitive/linkable data, return the original text with an empty list.
-"""
+def _verify(original, redacted, mapping, edits):
+    # Exact reconstruction checks both mapping identity and unmodified bytes.
+    if mapping.restore(redacted) != original:
+        raise SanitizationError("Integrity verification failed")
+    if _RESIDUAL.search(redacted) or next(detect.rules(redacted), None) is not None:
+        raise SanitizationError("Residual sensitive data detected")
+    for match in _ADDRESS.finditer(redacted):
+        try:
+            ipaddress.IPv4Address(match[0])
+        except ValueError:
+            continue
+        raise SanitizationError("Unmasked address in output")
+    # Look for disclosed, complete occurrences outside generated placeholders.
+    visible = TOKEN.sub("\x00", redacted)
+    for value in {original[h.start : h.end] for h in edits}:
+        if value in visible and next(detect.literal_spans(visible, value, "OTHER"), None):
+            raise SanitizationError("A known value remains in the output")
 
-def _call_llm(prompt: str, model: str | None = None, think: bool = True) -> str:
-    """Call local Ollama model and return the response content.
 
-    When ``think`` is True (default), the model's explicit reasoning is enabled
-    for higher recall and a large output budget is used so the thinking does not
-    crowd out the final JSON. When ``think`` is False, reasoning is disabled and
-    a smaller budget is used for faster, cheaper passes.
-    """
-    response = ollama.chat(
-        model=resolve_model(model),
-        messages=[
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": prompt}
-        ],
-        think=think,
-        options={"temperature": 0.1, "num_predict": 81920 if think else 8192}
-    )
-    return response["message"]["content"].strip()
+class PIISanitizer:
+    """One instance per trusted case. Use sequentially to share pseudonyms across files."""
 
-def _model_present(model: str) -> bool:
-    """Return True if ``model`` is already installed locally in Ollama."""
-    try:
-        resp = ollama.list()
-    except Exception:
-        # If we can't tell, assume it's present so we never delete a model we
-        # didn't demonstrably bring up ourselves.
-        return True
+    def __init__(
+        self,
+        model=local.DEFAULT_MODEL,
+        *,
+        multi_pass=3,
+        max_retries=1,
+        mode="hybrid",
+        ner_model=None,
+        terms=(),
+        progress=None,
+        block_bytes=None,
+    ):
+        if mode not in ("hybrid", "rules"):
+            raise ValueError("Choose hybrid or rules mode")
+        if type(multi_pass) is not int or not 1 <= multi_pass <= 8:
+            raise ValueError("multi_pass must be in 1..8")
+        if type(max_retries) is not int or not 0 <= max_retries <= 5:
+            raise ValueError("max_retries must be in 0..5")
+        limit = _MAX_BLOCK if mode == "hybrid" else _MAX_RULE_BLOCK
+        if block_bytes is None:
+            block_bytes = limit
+        if type(block_bytes) is not int or not 1 <= block_bytes <= limit:
+            raise ValueError("Invalid block budget")
+        if mode == "hybrid" and model not in local.LOCAL_MODELS:
+            raise ValueError("Unapproved local model")
+        if isinstance(terms, str):
+            raise TypeError("Use a sequence of private terms")
+        self._terms = tuple(terms)
+        if any(
+            not isinstance(v, str) or not v.strip() or "\n" in v or "\r" in v or TOKEN.search(v)
+            for v in self._terms
+        ):
+            raise ValueError("Expected single-line private terms")
+        self.model = model
+        self.multi_pass = multi_pass
+        self.max_retries = max_retries
+        self.mode = mode
+        self.progress = progress
+        self.block_bytes = block_bytes
+        self._ner = detect.load_ner(ner_model) if ner_model else None
+        self._mapping = Mapping()
 
-    models = getattr(resp, "models", None)
-    if models is None and isinstance(resp, dict):
-        models = resp.get("models", [])
+    def save_mapping(self, path, key: bytes):
+        """Explicitly export the private case map with a Fernet key."""
+        self._mapping.save(path, key)
 
-    installed = []
-    for m in models or []:
-        name = getattr(m, "model", None) or getattr(m, "name", None)
-        if name is None and isinstance(m, dict):
-            name = m.get("model") or m.get("name")
-        if name:
-            installed.append(name)
+    def load_mapping(self, path, key: bytes):
+        self._mapping = Mapping.load(path, key)
 
-    if ":" in model:  # explicit tag → require exact match
-        return model in installed
-    # No tag given → match the repository regardless of tag (e.g. :latest).
-    return any(n == model or n.split(":")[0] == model for n in installed)
+    def restore_text(self, text: str) -> str:
+        """For trusted local use only. Never expose this to external agents."""
+        return self._mapping.restore(text)
 
-def _ensure_model(model: str) -> bool:
-    """Make sure ``model`` is available locally, pulling it if missing.
-
-    Returns True only when this call pulled the model (i.e. it was absent
-    beforehand), so the caller can decide whether cleanup is warranted.
-    """
-    if _model_present(model):
-        return False
-    print(f"[pii-sanitizer] Model '{model}' not found locally; pulling ...", flush=True)
-    ollama.pull(model)
-    print(f"[pii-sanitizer] Model '{model}' pulled.", flush=True)
-    return True
-
-def _remove_model(model: str | None = None) -> bool:
-    """Remove the local Ollama model to reclaim disk/VRAM once the job is done.
-
-    Best-effort: failures (e.g. model already absent) are reported but never
-    raised, so cleanup can never mask a successful sanitization result.
-    """
-    model = resolve_model(model)
-    try:
-        print(f"[pii-sanitizer] Removing Ollama model '{model}' ...", flush=True)
-        ollama.delete(model)
-        print(f"[pii-sanitizer] Model '{model}' removed.", flush=True)
-        return True
-    except Exception as exc:
-        print(f"[pii-sanitizer] Could not remove model '{model}': {exc}", flush=True)
-        return False
-
-def _extract_json(text: str) -> dict[str, Any]:
-    """Robustly extract the first JSON object from LLM output."""
-    # Try direct parse first
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
-
-    # Find balanced JSON
-    start = text.find("{")
-    if start == -1:
-        raise ValueError("No JSON object found in LLM response")
-
-    depth = 0
-    in_string = False
-    escaped = False
-    for i in range(start, len(text)):
-        char = text[i]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif char == "\\":
-                escaped = True
-            elif char == '"':
-                in_string = False
-        else:
-            if char == '"':
-                in_string = True
-            elif char == "{":
-                depth += 1
-            elif char == "}":
-                depth -= 1
-                if depth == 0:
-                    json_str = text[start : i + 1]
-                    return json.loads(json_str)
-
-    raise ValueError("Could not parse balanced JSON from LLM output")
-
-def sanitize_text(
-    text: str,
-    multi_pass: int = 3,
-    model: str | None = None,
-    remove_if_pulled: bool = True,
-    think: bool = True,
-) -> dict[str, Any]:
-    """
-    Sanitize text by detecting and redacting PII using local LLM.
-    Uses multi-pass strategy (default 3) and merges results for highest recall.
-
-    Model selection: ``model`` wins when given; otherwise the
-    ``PII_SANITIZER_MODEL`` environment variable, otherwise ``DEFAULT_MODEL``.
-
-    Model lifecycle: if the resolved model is not already installed in Ollama, it is
-    pulled automatically for this job. When ``remove_if_pulled`` is True
-    (default), a model that *this run* pulled is removed once every pass has
-    finished, reclaiming disk/VRAM. A model that was already installed before
-    the run is always left in place. Set ``remove_if_pulled=False`` to keep even
-    a freshly-pulled model resident (e.g. when sanitizing many inputs in a row).
-
-    Reasoning: when ``think`` is True (default), the model's explicit reasoning
-    is enabled for maximum recall. Set ``think=False`` for faster, lower-cost
-    passes that skip reasoning.
-    """
-    model = resolve_model(model)
-
-    if not text or not text.strip():
-        return {"redacted_text": text, "entities_found": []}
-
-    all_entities: list[dict] = []
-    redacted_versions: list[str] = []
-
-    base_prompt = f"{FEW_SHOT_EXAMPLES}\n\nNow process this new input:\nInput: \"{text}\"\nOutput:"
-
-    # Bring the model up if needed; only a model we pulled is a cleanup candidate.
-    try:
-        pulled_by_us = _ensure_model(model)
-    except Exception as exc:
-        print(f"[pii-sanitizer] Could not ensure model '{model}': {exc}", flush=True)
-        pulled_by_us = False
-
-    try:
-        successful_passes = 0
-        total_attempts = 0
-        max_attempts = max(multi_pass * 3, multi_pass)
-        while successful_passes < multi_pass and total_attempts < max_attempts:
-            total_attempts += 1
-            pass_number = successful_passes + 1
-            print(
-                f"[pii-sanitizer] Pass {pass_number}/{multi_pass} started "
-                f"(attempt={total_attempts}/{max_attempts}, model={model}, think={think})...",
-                flush=True,
-            )
-            try:
-                raw = _call_llm(base_prompt, model=model, think=think)
-                result = _extract_json(raw)
-
-                entities = result.get("entities_found", [])
-                redacted = result.get("redacted_text", text)
-
-                # Dedup entities by original_value
-                seen = {e["original_value"] for e in all_entities}
-                for ent in entities:
-                    if ent.get("original_value") and ent["original_value"] not in seen:
-                        all_entities.append(ent)
-                        seen.add(ent["original_value"])
-
-                redacted_versions.append(redacted)
-                successful_passes += 1
-                print(
-                    f"[pii-sanitizer] Pass {successful_passes}/{multi_pass} completed; "
-                    f"cumulative unique findings={len(all_entities)}.",
-                    flush=True,
+    def _scan_block(self, window, block):
+        def report(pass_no, attempt):
+            if self.progress:
+                self.progress(
+                    f"block {block}, pass {pass_no}/{self.multi_pass}, attempt {attempt}"
                 )
-            except Exception as exc:
-                print(
-                    f"[pii-sanitizer] Attempt {total_attempts}/{max_attempts} failed: "
-                    f"{type(exc).__name__}; retrying until {multi_pass} successful passes complete.",
-                    flush=True,
-                )
-                continue
 
-        if successful_passes < multi_pass:
-            raise RuntimeError(
-                f"Only {successful_passes}/{multi_pass} sanitizer passes completed "
-                f"after {total_attempts} attempts"
-            )
+        for index in range(self.multi_pass):
+            yield from local.detect(window, self.model, index, self.max_retries, report)
 
-        if not all_entities:
-            return {
-                "redacted_text": text,
-                "entities_found": [],
-                "passes_completed": len(redacted_versions),
-            }
-
-        # Final redaction using the union of all discovered entities
-        final_redacted = text
-        for ent in sorted(all_entities, key=lambda x: -len(x["original_value"])):  # longest first
-            placeholder = f"[{ent['type']}]"
-            final_redacted = final_redacted.replace(ent["original_value"], placeholder)
-
-        return {
-            "redacted_text": final_redacted,
-            "entities_found": all_entities,
-            "passes_completed": len(redacted_versions)
+    def _process(self, stream, out=None, include_text=True):
+        counts = Counter()
+        labels = Counter()
+        chunks = completed = before = after = 0
+        parts = [] if include_text else None
+        pending = []
+        ready = False
+        for primary, overlap in _windows(stream, self.block_bytes):
+            chunks += 1
+            window = primary + overlap
+            self._mapping.reserve(window)
+            hits = pending + list(detect.rules(window))
+            for term in self._terms:
+                if term in window:
+                    hits.extend(detect.literal_spans(window, term, "OTHER"))
+            if self._ner is not None:
+                hits.extend(detect.ner_spans(self._ner, window))
+            if self.mode == "hybrid" and window.strip():
+                if not ready:
+                    local.preflight(self.model)
+                    ready = True
+                hits.extend(self._scan_block(window, chunks))
+                completed += self.multi_pass
+            hits.extend(self._mapping.repeat_hits(window, hits))
+            edits, pending = _partition(window, len(primary), hits)
+            output = []
+            cursor = 0
+            for hit in edits:
+                token = self._mapping.token(hit.kind, primary[hit.start : hit.end])
+                labels[token] += 1
+                counts[TOKEN.fullmatch(token)[1]] += 1
+                output.extend((primary[cursor : hit.start], token))
+                cursor = hit.end
+            output.append(primary[cursor:])
+            clean = "".join(output)
+            _verify(primary, clean, self._mapping, edits)
+            if out is not None:
+                out.write(clean)
+            if parts is not None:
+                parts.append(clean)
+            before += len(primary)
+            after += len(clean)
+        result = {
+            "status": "ok",
+            "mode": self.mode,
+            "passes_completed": completed,
+            "original_length": before,
+            "redacted_length": after,
+            "entities_found": [
+                {"type": TOKEN.fullmatch(t)[1], "placeholder": t, "count": n}
+                for t, n in labels.items()
+            ],
+            "stats": {
+                "total_entities": sum(counts.values()),
+                "by_type": dict(counts),
+                "blocks": chunks,
+                "ner": self._ner is not None,
+            },
         }
-    finally:
-        # The sanitizer job is done — free the model only if we brought it up.
-        if remove_if_pulled and pulled_by_us:
-            _remove_model(model)
+        if parts is not None:
+            result["redacted_text"] = "".join(parts)
+        return result
 
-def sanitize_file(input_path: str, output_path: str | None = None, **kwargs) -> dict[str, Any]:
-    """Sanitize a text file."""
-    with open(input_path, "r", encoding="utf-8") as f:
-        content = f.read()
+    def sanitize_text(self, text: str) -> dict:
+        if not isinstance(text, str):
+            raise TypeError("Expected text")
+        return self._process(io.StringIO(text, newline=""))
 
-    result = sanitize_text(content, **kwargs)
+    def sanitize_file(self, input_path, output_path=None, *, include_text=True) -> dict:
+        """Commit an output only after all blocks succeed. Set include_text=False for large files."""
+        if not include_text and output_path is None:
+            raise ValueError("An output file is required when omitting text")
+        src = Path(input_path)
+        with src.open("r", encoding="utf-8", newline="") as stream:
+            if output_path is None:
+                return self._process(stream)
+            dst = Path(output_path)
+            if dst.exists() and dst.samefile(src):
+                raise SanitizationError("Input and output must be separate")
+            with atomic_text(dst) as out:
+                return self._process(stream, out, include_text)
 
-    if output_path:
-        with open(output_path, "w", encoding="utf-8") as f:
-            f.write(result["redacted_text"])
 
-    return result
+def sanitize_text(text: str, multi_pass=3, model=local.DEFAULT_MODEL, **options) -> dict:
+    return PIISanitizer(model, multi_pass=multi_pass, **options).sanitize_text(text)
+
+
+def sanitize_file(input_path, output_path=None, *, include_text=True, **options) -> dict:
+    return PIISanitizer(**options).sanitize_file(
+        input_path, output_path, include_text=include_text
+    )
+
+
+def send_redacted(text, send, **options):
+    """Pass only verified text to an application-provided callback."""
+    result = sanitize_text(text, **options)
+    return send(result["redacted_text"])
+
+
+if __name__ == "__main__":
+    from _pii_sanitizer.cli import main
+
+    raise SystemExit(main())
