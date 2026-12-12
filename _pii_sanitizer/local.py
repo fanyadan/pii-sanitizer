@@ -11,6 +11,8 @@ DEFAULT_MODEL = "gemma4:26b"
 # An operator must review this list before adding another model.
 LOCAL_MODELS = frozenset({DEFAULT_MODEL, "gemma4:e2b", "gemma4:e4b"})
 CONTEXT = 16384
+# Reasoning tokens share this budget, so a thinking run gets more headroom.
+_OUTPUT_BUDGET = {False: 4096, True: 8192}
 _SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -44,6 +46,45 @@ _FOCUS = (
     "Double-check contextual names, employment and indirect identifiers.",
     "Double-check secrets and private infrastructure in logs and configuration.",
 )
+
+
+def configured_model() -> str:
+    """Model named by the trusted local environment, if any."""
+    return os.getenv("PII_SANITIZER_MODEL", "").strip()
+
+
+def resolve_model(model: str | None = None) -> str:
+    """Resolve the model: explicit argument, then PII_SANITIZER_MODEL, then DEFAULT_MODEL."""
+    return model or configured_model() or DEFAULT_MODEL
+
+
+def set_default_model(model: str) -> None:
+    """Change the process-wide fallback model for this process only.
+
+    This selects; it does not approve. A fallback outside :func:`approved_models`
+    is rejected when a sanitizer is built.
+    """
+    global DEFAULT_MODEL
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("Expected a model name")
+    DEFAULT_MODEL = model.strip()
+
+
+def approved_models() -> frozenset[str]:
+    """The reviewed allowlist plus tags an operator approved through the environment.
+
+    Selecting a model never widens this set. ``PII_SANITIZER_MODEL`` only chooses
+    among approved tags; ``PII_SANITIZER_ALLOW_MODELS`` (comma separated) is the
+    separate, explicit way to add tags after review. Keeping approval apart from
+    selection is what stops a cloud alias from being reached by setting one
+    environment variable.
+    """
+    extra = {
+        name.strip()
+        for name in os.getenv("PII_SANITIZER_ALLOW_MODELS", "").split(",")
+        if name.strip()
+    }
+    return LOCAL_MODELS | extra
 
 
 def _unique(pairs):
@@ -116,7 +157,7 @@ def preflight(model: str) -> None:
     host = os.getenv("OLLAMA_HOST", "").removeprefix("http://").rstrip("/")
     if host not in {"", "127.0.0.1", "127.0.0.1:11434", "localhost", "localhost:11434"}:
         raise SanitizationError("Only the default loopback Ollama endpoint is allowed")
-    if model not in LOCAL_MODELS:
+    if model not in approved_models():
         raise SanitizationError("Unapproved local model")
     try:
         info = _post("/api/show", {"model": model})
@@ -131,17 +172,23 @@ def preflight(model: str) -> None:
         raise SanitizationError("Local Ollama model unavailable or unverified") from None
 
 
-def detect(text: str, model: str, pass_index: int, max_retries: int, progress) -> list[Span]:
+def detect(
+    text: str, model: str, pass_index: int, max_retries: int, progress, think: bool = False
+) -> list[Span]:
     request = {
         "model": model,
         "stream": False,
-        "think": False,
+        "think": bool(think),
         "messages": [
             {"role": "system", "content": _TASK + "\n" + _FOCUS[pass_index % len(_FOCUS)]},
             {"role": "user", "content": json.dumps(text, ensure_ascii=False)},
         ],
         "format": _SCHEMA,
-        "options": {"num_ctx": CONTEXT, "num_predict": 4096, "temperature": 0.1},
+        "options": {
+            "num_ctx": CONTEXT,
+            "num_predict": _OUTPUT_BUDGET[bool(think)],
+            "temperature": 0.1,
+        },
     }
     for attempt in range(max_retries + 1):
         if progress:

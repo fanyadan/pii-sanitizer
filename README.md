@@ -74,6 +74,23 @@ An unavailable service, an incomplete response, invented evidence or a
 required pass failing after retries blocks publication. The model supplies
 literal evidence. Python resolves offsets and applies replacements.
 
+The model is never hard-coded at the call sites. It resolves in this order:
+
+1. the `model=` argument, or `--model` on the command line
+2. `PII_SANITIZER_MODEL`
+3. `local.DEFAULT_MODEL` (`gemma4:26b`), also settable per process with
+   `pii_sanitizer.set_default_model(...)`
+
+Selection does not widen the allowlist. A tag outside the reviewed set is
+rejected even when the environment selects it, so pointing one variable at a
+cloud alias fails closed. To use another reviewed tag, list it in
+`PII_SANITIZER_ALLOW_MODELS` (comma separated) or edit `LOCAL_MODELS`. Keep that
+a deliberate operator decision on the trusted host.
+
+Reasoning is off by default because the entity schema already constrains the
+reply. Pass `--think` (or `think=True`) to enable it for higher recall; the
+generated-token budget rises from 4,096 to 8,192. Leave it off for faster passes.
+
 `--passes` accepts 1–8. The three rotating prompts emphasize identity, context
 and infrastructure. `--max-retries` accepts 0–5 additional attempts per chat
 pass, default 1. There is no fallback to rules on inference failure. Progress
@@ -103,7 +120,7 @@ print(report["stats"])
 assert case.restore_text(report["redacted_text"]) == log
 ```
 
-`sanitize_text(text, multi_pass=3, model="gemma4:26b", max_retries=1)` and
+`sanitize_text(text, multi_pass=3, model=None, think=False, max_retries=1)` and
 `sanitize_file(src, dst, include_text=False)` are available at module level.
 File output uses a private temporary file and atomic replacement. Set
 `include_text=False` with an output path to avoid retaining the full result.

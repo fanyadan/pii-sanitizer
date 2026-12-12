@@ -10,9 +10,18 @@ from pathlib import Path
 
 from _pii_sanitizer import SanitizationError, detect, local
 from _pii_sanitizer.detect import TOKEN, Span
+from _pii_sanitizer.local import resolve_model, set_default_model
 from _pii_sanitizer.storage import Mapping, atomic_text
 
-__all__ = ["PIISanitizer", "SanitizationError", "sanitize_file", "sanitize_text", "send_redacted"]
+__all__ = [
+    "PIISanitizer",
+    "SanitizationError",
+    "resolve_model",
+    "sanitize_file",
+    "sanitize_text",
+    "send_redacted",
+    "set_default_model",
+]
 # Budget the escaped JSON body, with room for one complete look-ahead record.
 _MAX_BLOCK = 3072
 _MAX_RULE_BLOCK = 64 * 1024
@@ -88,7 +97,7 @@ class PIISanitizer:
 
     def __init__(
         self,
-        model=local.DEFAULT_MODEL,
+        model=None,
         *,
         multi_pass=3,
         max_retries=1,
@@ -97,6 +106,7 @@ class PIISanitizer:
         terms=(),
         progress=None,
         block_bytes=None,
+        think=False,
     ):
         if mode not in ("hybrid", "rules"):
             raise ValueError("Choose hybrid or rules mode")
@@ -104,12 +114,16 @@ class PIISanitizer:
             raise ValueError("multi_pass must be in 1..8")
         if type(max_retries) is not int or not 0 <= max_retries <= 5:
             raise ValueError("max_retries must be in 0..5")
+        if type(think) is not bool:
+            raise ValueError("think must be a boolean")
         limit = _MAX_BLOCK if mode == "hybrid" else _MAX_RULE_BLOCK
         if block_bytes is None:
             block_bytes = limit
         if type(block_bytes) is not int or not 1 <= block_bytes <= limit:
             raise ValueError("Invalid block budget")
-        if mode == "hybrid" and model not in local.LOCAL_MODELS:
+        # An explicit argument wins; otherwise PII_SANITIZER_MODEL; otherwise DEFAULT_MODEL.
+        model = local.resolve_model(model)
+        if mode == "hybrid" and model not in local.approved_models():
             raise ValueError("Unapproved local model")
         if isinstance(terms, str):
             raise TypeError("Use a sequence of private terms")
@@ -120,6 +134,7 @@ class PIISanitizer:
         ):
             raise ValueError("Expected single-line private terms")
         self.model = model
+        self.think = think
         self.multi_pass = multi_pass
         self.max_retries = max_retries
         self.mode = mode
@@ -147,7 +162,9 @@ class PIISanitizer:
                 )
 
         for index in range(self.multi_pass):
-            yield from local.detect(window, self.model, index, self.max_retries, report)
+            yield from local.detect(
+                window, self.model, index, self.max_retries, report, think=self.think
+            )
 
     def _process(self, stream, out=None, include_text=True):
         counts = Counter()
@@ -232,7 +249,7 @@ class PIISanitizer:
                 return self._process(stream, out, include_text)
 
 
-def sanitize_text(text: str, multi_pass=3, model=local.DEFAULT_MODEL, **options) -> dict:
+def sanitize_text(text: str, multi_pass=3, model=None, **options) -> dict:
     return PIISanitizer(model, multi_pass=multi_pass, **options).sanitize_text(text)
 
 

@@ -14,6 +14,7 @@ from pii_sanitizer import (
     sanitize_file,
     sanitize_text,
     send_redacted,
+    set_default_model,
 )
 
 RAW = "Ada Example <ada@example.org>"
@@ -29,6 +30,8 @@ def evidence(*pairs):
 @pytest.fixture
 def model(monkeypatch):
     monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    monkeypatch.delenv("PII_SANITIZER_MODEL", raising=False)
+    monkeypatch.delenv("PII_SANITIZER_ALLOW_MODELS", raising=False)
     responses = []
     calls = []
 
@@ -172,6 +175,75 @@ def test_untrusted_configuration_refused(monkeypatch, model):
     assert not model[1]
 
 
+def test_model_resolution_precedence(monkeypatch):
+    monkeypatch.delenv("PII_SANITIZER_MODEL", raising=False)
+    monkeypatch.delenv("PII_SANITIZER_ALLOW_MODELS", raising=False)
+    assert local.resolve_model() == local.DEFAULT_MODEL
+    assert local.resolve_model("gemma4:e2b") == "gemma4:e2b"
+    monkeypatch.setenv("PII_SANITIZER_MODEL", "qwen3.8:27b")
+    assert local.resolve_model() == "qwen3.8:27b"
+    assert local.resolve_model("gemma4:e2b") == "gemma4:e2b"
+    # Selecting a model must never approve it.
+    assert "qwen3.8:27b" not in local.approved_models()
+    monkeypatch.setenv("PII_SANITIZER_ALLOW_MODELS", " qwen3.8:27b , other-model ")
+    assert local.approved_models() >= {"qwen3.8:27b", "other-model"}
+
+
+def test_configured_model_is_used_and_approved(monkeypatch, model):
+    monkeypatch.setenv("PII_SANITIZER_MODEL", "qwen3.8:27b")
+    monkeypatch.setenv("PII_SANITIZER_ALLOW_MODELS", "qwen3.8:27b")
+    responses, calls = model
+    responses.append(EMPTY)
+    sanitize_text(RAW, multi_pass=1)
+    assert calls[0] == ("/api/show", {"model": "qwen3.8:27b"})
+    assert calls[1][1]["model"] == "qwen3.8:27b"
+
+
+def test_unapproved_configured_model_still_refused(monkeypatch):
+    monkeypatch.setenv("PII_SANITIZER_MODEL", "gemma4:26b-cloud")
+    with pytest.raises(ValueError):
+        PIISanitizer()
+    monkeypatch.delenv("PII_SANITIZER_MODEL")
+    with pytest.raises(ValueError):
+        PIISanitizer(model="gemma4:26b-cloud")
+
+
+def test_set_default_model_changes_fallback(monkeypatch):
+    monkeypatch.delenv("PII_SANITIZER_MODEL", raising=False)
+    original = local.DEFAULT_MODEL
+    try:
+        set_default_model("gemma4:e4b")
+        assert local.resolve_model() == "gemma4:e4b"
+        assert PIISanitizer().model == "gemma4:e4b"
+        assert PIISanitizer(mode="rules").model == "gemma4:e4b"
+    finally:
+        local.DEFAULT_MODEL = original
+
+
+def test_set_default_model_rejects_blank():
+    with pytest.raises(ValueError):
+        set_default_model("   ")
+
+
+def test_think_toggle_shapes_request(model):
+    responses, calls = model
+    responses.extend([EMPTY, EMPTY])
+    sanitize_text(RAW, multi_pass=1)
+    sanitize_text(RAW, multi_pass=1, think=True)
+    chats = [body for path, body in calls if path == "/api/chat"]
+    quiet, reasoning = chats
+    assert quiet["think"] is False
+    assert quiet["options"]["num_predict"] == 4096
+    assert reasoning["think"] is True
+    assert reasoning["options"]["num_predict"] == 8192
+
+
+@pytest.mark.parametrize("bad", ["yes", 1, None])
+def test_think_must_be_boolean(bad):
+    with pytest.raises(ValueError):
+        sanitize_text(RAW, multi_pass=1, think=bad)
+
+
 @pytest.mark.parametrize(
     "kwargs",
     [
@@ -203,6 +275,7 @@ def test_bad_options(kwargs):
 def test_preflight_is_pinned_and_receives_no_data(monkeypatch, content):
     outbound = []
     monkeypatch.delenv("OLLAMA_HOST", raising=False)
+    monkeypatch.delenv("PII_SANITIZER_MODEL", raising=False)
 
     class Connection:
         status = 200

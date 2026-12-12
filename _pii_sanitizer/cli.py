@@ -11,16 +11,27 @@ import tempfile
 from pathlib import Path
 
 from . import SanitizationError
-from .local import DEFAULT_MODEL, LOCAL_MODELS
+from .local import DEFAULT_MODEL, approved_models, resolve_model
 from .storage import atomic_text
 
 
 def options(parser):
     parser.add_argument("--mode", choices=("rules", "hybrid"), default="hybrid")
-    parser.add_argument("--model", choices=sorted(LOCAL_MODELS), default=DEFAULT_MODEL)
+    parser.add_argument(
+        "--model",
+        help=(
+            "Approved local model tag "
+            f"(default: $PII_SANITIZER_MODEL or {DEFAULT_MODEL})"
+        ),
+    )
     parser.add_argument("--passes", type=int, default=3, dest="multi_pass")
     parser.add_argument("--max-retries", type=int, default=1)
     parser.add_argument("--ner-model", help="Installed local spaCy model or directory")
+    parser.add_argument(
+        "--think",
+        action="store_true",
+        help="Enable model reasoning tokens for higher recall at higher cost",
+    )
 
 
 def _check_paths(paths):
@@ -55,6 +66,10 @@ def _run(args):
         ) as stream:
             stream.write(Fernet.generate_key())
         return
+    # Resolve here so an unapproved tag is reported plainly, before any request.
+    model = resolve_model(args.model)
+    if args.mode == "hybrid" and model not in approved_models():
+        raise SanitizationError("Unapproved local model")
     _check_paths((args.input, args.output, args.map, args.key_file, args.terms_file))
     if bool(args.map) != bool(args.key_file):
         raise SanitizationError("Both --map and --key-file are required")
@@ -78,10 +93,11 @@ def _run(args):
     case = PIISanitizer(
         terms=terms,
         mode=args.mode,
-        model=args.model,
+        model=model,
         multi_pass=args.multi_pass,
         max_retries=args.max_retries,
         ner_model=args.ner_model,
+        think=args.think,
         progress=(lambda msg: print(msg, file=sys.stderr, flush=True)) if args.progress else None,
     )
     if args.map and args.map.exists():
