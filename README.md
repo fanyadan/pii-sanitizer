@@ -1,5 +1,9 @@
 # pii-sanitizer
 
+[![Tests](https://github.com/fanyadan/pii-sanitizer/actions/workflows/tests.yml/badge.svg)](https://github.com/fanyadan/pii-sanitizer/actions/workflows/tests.yml)
+![Python](https://img.shields.io/badge/python-3.10%20%7C%203.12%20%7C%203.13-blue)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Redact UTF-8 support tickets, configuration excerpts and Linux logs **before**
 they enter a remote model's context. The Python core runs on Python 3.10+ with
 the standard library. The default hybrid mode also requires a trusted local
