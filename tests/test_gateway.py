@@ -3,6 +3,7 @@ import asyncio
 import pytest
 
 from _pii_sanitizer.gateway import create_app, create_mcp
+from pii_sanitizer import SanitizationError
 
 
 def test_http_local_contract():
@@ -32,6 +33,9 @@ def test_http_local_contract():
         assert response.json()["redacted_text"] == "host=[HOST_001]"
         assert "canary" not in response.text
         assert response.headers["cache-control"] == "no-store"
+        repeated = b"retry DemoCanary42\n" + b"heartbeat\n" * 7000 + b"password=DemoCanary42\n"
+        blocked = client.post(url, headers=headers, content=repeated)
+        assert blocked.status_code == 422 and blocked.json() == {"status": "blocked"}
 
 
 def test_mcp_scoped_snapshot(tmp_path):
@@ -50,3 +54,12 @@ def test_mcp_scoped_snapshot(tmp_path):
         assert "unknown case" in str(unknown)
 
     asyncio.run(query())
+
+
+def test_mcp_checks_all_snapshots_before_serving(tmp_path):
+    pytest.importorskip("mcp")
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.write_text("approved by Ada Example")
+    second.write_text('full_name="Ada Example"')
+    with pytest.raises(SanitizationError, match="known value"):
+        create_mcp([first, second], mode="rules")

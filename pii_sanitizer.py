@@ -38,6 +38,7 @@ def _windows(stream, limit):
     """Emit whole records with one overlapping line. Bound even newline-free reads."""
     lines = []
     size = 0
+    secret_indent = None
     while True:
         line = stream.readline(limit + 1)
         if not line:
@@ -47,6 +48,7 @@ def _windows(stream, limit):
             raise SanitizationError("Oversized record. Split it locally at a safe boundary")
         if "\x00" in line:
             raise SanitizationError("Binary data is unsupported")
+        secret_indent = detect.check_continuation(line, secret_indent)
         if size + cost > limit:
             yield "".join(lines), line
             lines, size = [], 0
@@ -73,7 +75,7 @@ def _partition(text, boundary, spans):
     return detect.merge(current, boundary), pending
 
 
-def _verify(original, redacted, mapping, edits):
+def _verify(original, redacted, mapping):
     # Exact reconstruction checks both mapping identity and unmodified bytes.
     if mapping.restore(redacted) != original:
         raise SanitizationError("Integrity verification failed")
@@ -85,11 +87,6 @@ def _verify(original, redacted, mapping, edits):
         except ValueError:
             continue
         raise SanitizationError("Unmasked address in output")
-    # Look for disclosed, complete occurrences outside generated placeholders.
-    visible = TOKEN.sub("\x00", redacted)
-    for value in {original[h.start : h.end] for h in edits}:
-        if value in visible and next(detect.literal_spans(visible, value, "OTHER"), None):
-            raise SanitizationError("A known value remains in the output")
 
 
 class PIISanitizer:
@@ -201,13 +198,21 @@ class PIISanitizer:
                 cursor = hit.end
             output.append(primary[cursor:])
             clean = "".join(output)
-            _verify(primary, clean, self._mapping, edits)
+            _verify(primary, clean, self._mapping)
             if out is not None:
                 out.write(clean)
             if parts is not None:
                 parts.append(clean)
             before += len(primary)
             after += len(clean)
+        # A later record can identify an earlier literal as private. Verify the
+        # complete staged document before publishing, including preloaded values.
+        # File-only callers reuse the private output without retaining it in RAM.
+        if out is not None:
+            out.seek(0)
+            self._mapping.verify_document(out)
+        else:
+            self._mapping.verify_document(parts)
         result = {
             "status": "ok",
             "mode": self.mode,

@@ -109,9 +109,10 @@ _FIELD_VALUE = r"""([^\s,;"'{}<>\[\]，。；]+)"""
 _FIELD_SECRET = re.compile(_SECRET + _FIELD, re.IGNORECASE)
 _QUOTED = {
     '"': re.compile(r'"((?:\\[^\r\n]|[^"\\\r\n])*)"'),
-    "'": re.compile(r"'((?:\\[^\r\n]|[^'\\\r\n])*)'"),
+    "'": re.compile(r"'((?:''|\\[^\r\n]|[^'\\\r\n])*)'"),
 }
-_BARE = re.compile(r"""[^\s"'{}]+""")
+_LINE_VALUE = re.compile(r"[^\r\n]+")
+_TRAILING_FIELD = re.compile(r"(?:(?<![ \t])[ \t]+|(?<=[,;]))(?=#|[\w.-]+[ \t]*=)")
 _AUTH = re.compile(r"(?:Bearer|Basic)[ \t]+", re.IGNORECASE)
 _KEY_BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _FIELDS = (
@@ -231,36 +232,73 @@ def luhn(value: str) -> bool:
     )
 
 
+def check_continuation(line: str, previous: int | None) -> int | None:
+    """Track a bare field across blank records, even across block boundaries."""
+    if not line.strip():
+        return previous
+    indent = len(line) - len(line.lstrip(" \t"))
+    if previous is not None and indent > previous:
+        raise SanitizationError("Unsupported multiline secret")
+    match = _FIELD_SECRET.search(line)
+    if match and line[match.end() : match.end() + 1] not in _QUOTED:
+        return indent
+    return None
+
+
+def secret_fragments(value: str):
+    """Conservative masking may cover a comment or several log assignments.
+
+    Check the individual credentials too. This never shortens the redaction.
+    """
+    first, *fields = _TRAILING_FIELD.split(value)
+    yield first.rstrip(" \t,;")
+    for field in fields:
+        match = _FIELD_SECRET.match(field)
+        if match:
+            raw = field[match.end() :].rstrip(" \t,;")
+            quoted = _QUOTED.get(raw[:1])
+            if quoted:
+                complete = quoted.fullmatch(raw)
+                if not complete:
+                    raise SanitizationError("Ambiguous quoted secret")
+                raw = complete[1]
+            yield raw
+
+
 def secret_fields(text: str):
-    """Protect complete quoted values. Reject ambiguous truncated secrets."""
+    """Honor explicit quotes. A bare secret can contain spaces and delimiters."""
+    covered_until = 0
     for m in _FIELD_SECRET.finditer(text):
-        pos = m.end()
-        auth = _AUTH.match(text, pos)
-        if auth:
-            pos = auth.end()
-        if pos < len(text) and text[pos] in "\r\n" and ":" in m[0]:
-            raise SanitizationError("Unsupported multiline secret")
-        if pos == len(text) or text[pos] in "\r\n,;}":
+        if m.start() < covered_until:
             continue
+        pos = m.end()
+        if m[0].lower().startswith("authorization"):
+            auth = _AUTH.match(text, pos)
+            if auth:
+                pos = auth.end()
+        if pos == len(text):
+            continue
+        if text[pos] in "\r\n":
+            raise SanitizationError("Unsupported multiline secret")
         if text[pos] in _QUOTED:
             quoted = _QUOTED[text[pos]].match(text, pos)
             if not quoted:
                 raise SanitizationError("Unterminated quoted secret")
+            covered_until = quoted.end()
+            if covered_until < len(text) and text[covered_until] not in " \t\r\n,;}]":
+                raise SanitizationError("Ambiguous quoted secret")
             if quoted.group(1) and not TOKEN.fullmatch(quoted.group(1)):
                 yield Span(*quoted.span(1), "SECRET")
-        elif m[0].lower().startswith(("cookie", "set-cookie")) or (
-            m[0].lower().startswith("authorization") and not auth
-        ):
-            cookie = re.match(r"[^\r\n]+", text[pos:])[0]
-            if not TOKEN.fullmatch(cookie):
-                yield Span(pos, pos + len(cookie), "SECRET")
-        else:
-            raw = _BARE.match(text, pos)
-            if not raw or raw.group().startswith(("|", ">")) or raw.group().endswith("\\"):
-                raise SanitizationError("Unsupported secret format")
-            value = raw[0].rstrip(",;")
-            if value and not TOKEN.fullmatch(value):
-                yield Span(pos, pos + len(value), "SECRET")
+            continue
+
+        # In unstructured text even " k=v" or " #..." may be part of the
+        # secret. Mask the whole remainder of the record in ambiguous cases.
+        raw = _LINE_VALUE.match(text, pos)
+        if not raw or raw[0].startswith(("|", ">")) or raw[0].rstrip().endswith("\\"):
+            raise SanitizationError("Unsupported secret format")
+        covered_until = raw.end()
+        if not TOKEN.fullmatch(raw[0]):
+            yield Span(*raw.span(), "SECRET")
 
 
 def rules(text: str):

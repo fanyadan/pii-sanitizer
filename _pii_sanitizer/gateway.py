@@ -91,6 +91,10 @@ def create_mcp(files: list[Path], **settings):
         result = sanitizer.sanitize_text(content.decode("utf-8"))
         cases[f"case{i}"] = result["redacted_text"]
 
+    # The last selected file can identify a literal in an earlier snapshot.
+    # Check the entire batch before binding anything to the MCP tool.
+    sanitizer._mapping.verify_document(cases.values())
+
     @server.tool()
     def read_sanitized(case: str = "case1") -> dict:
         """Read preprocessed text by the operator's alias, for example case1."""

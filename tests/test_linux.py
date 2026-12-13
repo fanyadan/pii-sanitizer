@@ -128,7 +128,7 @@ def test_cli_stdout_and_stats_separate():
     assert json.loads(proc.stderr)["total_entities"] == 1
 
 
-def test_optional_vault_cli_roundtrip_and_tamper(tmp_path):
+def test_optional_vault_cli_roundtrip_and_tamper(tmp_path, monkeypatch):
     pytest.importorskip("cryptography")
 
     def cli(*args, ok=True):
@@ -149,6 +149,10 @@ def test_optional_vault_cli_roundtrip_and_tamper(tmp_path):
     opts = ["--key-file", key, "--map", vault]
     cli("--mode", "rules", *opts, src, "-o", out)
     assert b"canary" not in vault.read_bytes() + out.read_bytes()
+    monkeypatch.setenv("PII_SANITIZER_MODEL", "unapproved-configured-tag")
+    monkeypatch.delenv("PII_SANITIZER_ALLOW_MODELS", raising=False)
+    cli(src, "-o", restored, ok=False)
+    assert not restored.exists()
     cli("--restore", *opts, out, "-o", restored)
     assert restored.read_bytes() == src.read_bytes()
     restored.unlink()

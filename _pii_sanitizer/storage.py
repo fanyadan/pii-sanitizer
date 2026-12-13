@@ -4,12 +4,58 @@ import json
 import os
 import re
 import tempfile
-from collections import Counter
+from collections import Counter, deque
 from contextlib import contextmanager
 from pathlib import Path
 
 from . import SanitizationError
-from .detect import TOKEN, Span
+from .detect import TOKEN, Span, secret_fragments
+
+# An ASCII word is indivisible, just as in detect.literal_spans. Punctuation
+# and non-ASCII characters are individual units so "李明" can match "请李明确认".
+_UNIT = re.compile(r"[A-Za-z0-9_]+|[^A-Za-z0-9_]")
+
+
+class _KnownValues:
+    """Aho-Corasick over literal units. Scan once even for a large case map."""
+
+    def __init__(self, values):
+        self.edges = [{}]
+        self.terminal = set()
+        for value in values:
+            state = 0
+            for unit in _UNIT.findall(value):
+                if unit not in self.edges[state]:
+                    self.edges[state][unit] = len(self.edges)
+                    self.edges.append({})
+                state = self.edges[state][unit]
+            self.terminal.add(state)
+
+        # On a mismatch, retain the longest suffix that is also a prefix.
+        self.failure = [0] * len(self.edges)
+        queue = deque(self.edges[0].values())
+        while queue:
+            state = queue.popleft()
+            for unit, child in self.edges[state].items():
+                suffix = self.advance(self.failure[state], unit)
+                self.failure[child] = suffix
+                if suffix in self.terminal:
+                    self.terminal.add(child)
+                queue.append(child)
+
+    def advance(self, state, unit):
+        while state and unit not in self.edges[state]:
+            state = self.failure[state]
+        return self.edges[state].get(unit, 0)
+
+    def verify(self, records):
+        for record in records:
+            state = 0
+            # NUL cannot occur in an input record or an imported value.
+            for match in _UNIT.finditer(TOKEN.sub("\x00", record)):
+                state = self.advance(state, match[0])
+                if state in self.terminal:
+                    raise SanitizationError("A known value remains in the output")
 
 
 @contextmanager
@@ -19,7 +65,7 @@ def atomic_text(path):
     if path.is_symlink():
         raise SanitizationError("Refusing a symbolic link as output")
     with tempfile.NamedTemporaryFile(
-        mode="w", dir=path.parent, encoding="utf-8", newline="", delete=False
+        mode="w+", dir=path.parent, encoding="utf-8", newline="", delete=False
     ) as stream:
         tmp = Path(stream.name)
         try:
@@ -59,6 +105,19 @@ class Mapping:
             if kind in kinds:
                 extra.append(Span(*match.span(), kind))
         return extra
+
+    def _verification_values(self):
+        for value, token in self._labels.items():
+            yield value
+            if token.startswith(("[SECRET_", "[PASSWORD_", "[API_KEY_", "[TOKEN_")):
+                for fragment in secret_fragments(value):
+                    if fragment and fragment != value:
+                        yield fragment
+
+    def verify_document(self, records):
+        """Only call after learning all values. Records must end on line boundaries."""
+        if self._labels:
+            _KnownValues(self._verification_values()).verify(records)
 
     def token(self, kind: str, value: str) -> str:
         if value not in self._labels:
@@ -111,6 +170,7 @@ class Mapping:
                     not match
                     or not isinstance(value, str)
                     or not value
+                    or re.search(r"[\x00\r\n]", value)
                     or token in result._reserved
                 ):
                     raise ValueError

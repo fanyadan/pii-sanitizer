@@ -33,7 +33,17 @@ The budget counts the UTF-8 bytes of a JSON-escaped line including its line
 ending. Windows overlap by one whole line. Very long, binary, invalid UTF-8 or
 unsupported multiline secret inputs can be refused. Extract relevant text
 locally from archives, packet captures and memory dumps before processing.
-The mapping and counters grow with the number of distinct entities.
+The mapping, counters and final verification index grow with the distinct
+entities in a case. File-only processing rereads the private staged output
+one record at a time.
+
+Quote secrets when other fields share a line. The sanitizer masks an
+unquoted secret through the end of its record, including spaces, comments
+and any trailing fields. For example, `password: demo phrase remains`
+becomes `password: [SECRET_001]`. Ambiguous quoted values, block scalars,
+trailing backslashes and indented continuations after bare secrets can
+block the whole document. This is a text filter. Use a format-aware
+exporter when the output must remain valid configuration syntax.
 
 Rules cover common emails, phone numbers, identity and banking formats, Linux
 user and host fields, syslog hosts, NFS servers, IPv4, IPv6, MACs, UUIDs and
@@ -87,9 +97,9 @@ cloud alias fails closed. To use another reviewed tag, list it in
 `PII_SANITIZER_ALLOW_MODELS` (comma separated) or edit `LOCAL_MODELS`. Keep that
 a deliberate operator decision on the trusted host.
 
-Reasoning is off by default because the entity schema already constrains the
-reply. Pass `--think` (or `think=True`) to enable it for higher recall; the
-generated-token budget rises from 4,096 to 8,192. Leave it off for faster passes.
+Reasoning is off by default. Pass `--think` (or `think=True`) to enable it.
+The generated-token budget rises from 4,096 to 8,192. Measure the effect on
+recall, false positives and latency for the chosen model and input.
 
 `--passes` accepts 1–8. The three rotating prompts emphasize identity, context
 and infrastructure. `--max-retries` accepts 0–5 additional attempts per chat
@@ -129,11 +139,21 @@ prompt or original-value list is included in the result.
 
 The public result contains `status`, `mode`, lengths, aggregate `stats`,
 `passes_completed` across blocks, and `entities_found` with only `type`,
-`placeholder` and `count` per label. For each block the verifier checks exact
-round-trip reconstruction, residual patterns and remaining detected values.
+`placeholder` and `count` per label. Each block must round-trip exactly and
+pass residual pattern checks. A final scan checks every staged record against
+the complete case map, including values learned in later blocks and earlier
+files. A complete known literal outside placeholders blocks publication.
+For example, a bare `retry DemoCanary42` can block a document containing
+`password=DemoCanary42` thousands of lines later. Add the value to a private
+`--terms-file` and rerun to redact all literal occurrences.
+
 The mapping is private in process memory. The same literal receives the same
 label. Unknown tokens are rejected on restore. Reusing literal placeholder
 strings across separate documents can cause a conflict, which blocks output.
+Separate calls cannot recall earlier output. If multiple files will be
+shared together, hold them locally and check each against the completed map
+before release. The MCP adapter performs this final check across its entire
+batch before exposing the tool.
 
 For a local integration, `send_redacted(text, callback)` calls the supplied
 callback only after the checks and passes just the cleaned string. Add
@@ -172,7 +192,8 @@ pii-sanitizer --restore --map case42.vault --key-file "$key" node1.clean -o node
 
 Use a new key and map per case. The key file is created exclusively with mode
 0600. Fernet authenticates and encrypts the mapping. Serialize updates to a
-shared map. The map and output are separate atomic files. Only restore trusted
+shared map. The map and output are separate atomic files. Restoration works
+offline and ignores model approval settings. Only restore trusted
 local documents. Never restore arbitrary model-generated text automatically
 since it can contain guessed tokens. Keep restored data out of agent logs.
 
@@ -199,19 +220,65 @@ its own access controls before calling a remote model.
 
 ## Tests
 
+Run the offline tests and the dependency-free benchmark from the checkout.
+GitHub Actions checks Python 3.10, 3.12 and 3.13 and saves each rules report
+as JSON. Python 3.12 also exercises the optional adapters and spaCy.
+
 ```sh
-python3 tests/verify.py
-python -m pytest -q
-PII_TEST_LIVE=1 python -m pytest -q -m live
-python tests/verify.py --mode hybrid --passes 3
+python3 tests/verify.py --suite full
+python3 tests/verify.py --suite smoke
+python -m pytest -q -m "not live"
 ```
 
-The first command is dependency-free. It prints exact-span metrics on 25
-synthetic records including eight negative controls. They are diagnostics for
-this small corpus. Evaluate on representative, separately labeled data before
-using a workflow. The ordinary test suite uses deterministic fixtures,
-including a loopback HTTP stub. Tests for optional packages skip when missing.
-The last two commands make real local model requests with synthetic data.
+The full suite contains the 25 original records plus 24 variations of each of
+24 templates. Its 601 synthetic records cover Linux diagnostics, credentials,
+contact details, bilingual text and 104 negative controls. The smoke suite
+retains the original 25 records and eight controls for direct comparisons.
+Rules mode defaults to full. Hybrid mode defaults to smoke to limit local
+inference time. Optional dependencies are skipped when absent.
+
+Use a trusted local daemon and an installed, approved model for live runs.
+The comparison warms each configuration once and evaluates the same
+records independently with reasoning off and then on. Use `--think` for a
+single reasoning run or change `--passes` to test the production pass count.
+
+```sh
+PII_SANITIZER_MODEL=gemma4:e2b PII_TEST_LIVE=1 python -m pytest -q -m live
+python tests/verify.py --mode hybrid --model gemma4:e2b --suite smoke --passes 1 --compare-think
+```
+
+Reports contain aggregate exact-span scores, changed controls, blocked
+documents and elapsed time. Per-record latency includes preflight, inference,
+retries and verification. A blocked record contributes no predictions and
+all its labeled spans count as misses. The benchmark prints JSON and exits
+with status 2 if any measured record was blocked. Inspect the blocked count
+before interpreting recall. A blocked record releases no document.
+
+These template-based results describe this corpus only. Evaluate on
+independently labeled samples representative of your workflow before sharing.
+
+### Measured results
+
+One CPU run used Python 3.12.16 on Linux, nine virtual CPUs, Ollama 0.40.22
+and `gemma4:e2b` (Ollama ID `b37049369adf`). Both hybrid runs used **one
+pass** and no spaCy. The ordinary hybrid default remains three passes. The
+25-record suite has 32 labeled spans and eight controls.
+
+| Smoke suite | TP | FP | FN | Precision | Recall | Blocked | Changed controls | Total time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rules | 28 | 0 | 4 | 100% | 87.50% | 0 | 0 | 0.006 s |
+| Gemma 4 E2B hybrid, reasoning off | 30 | 1 | 2 | 96.77% | 93.75% | 0 | 0 | 40.59 s |
+| Gemma 4 E2B hybrid, reasoning on | 26 | 7 | 6 | 78.79% | 81.25% | 1 | 1 | 559.03 s |
+
+Reasoning took about 13.8 times as long in this run. One document was
+blocked with reasoning enabled, so the comparison exited with status 2.
+The model can vary across runs. Repeat the comparison for your own hardware,
+model and pass count before choosing settings.
+
+On the separate **601-record full suite**, rules found 892 of 968 labeled
+spans (92.15% recall), with zero false positives, zero blocked documents
+and all 104 controls unchanged. The full suite has a different mix of
+examples. Compare configurations on the same suite.
 
 ## License
 
